@@ -68,6 +68,165 @@ pub enum Ltl {
     Eventually(Box<Ltl>),
 }
 
+fn collapse_always(inner: Ltl) -> Ltl {
+    match inner {
+        Ltl::Always(f) => Ltl::Always(f),
+        Ltl::Eventually(box_inner) => match *box_inner {
+            Ltl::Always(f) => Ltl::Eventually(Box::new(Ltl::Always(f))),
+            other => Ltl::Always(Box::new(Ltl::Eventually(Box::new(other)))),
+        },
+        other => Ltl::Always(Box::new(other)),
+    }
+}
+
+fn collapse_eventually(inner: Ltl) -> Ltl {
+    match inner {
+        Ltl::Eventually(f) => Ltl::Eventually(f),
+        Ltl::Always(box_inner) => match *box_inner {
+            Ltl::Eventually(f) => Ltl::Always(Box::new(Ltl::Eventually(f))),
+            other => Ltl::Eventually(Box::new(Ltl::Always(Box::new(other)))),
+        },
+        other => Ltl::Eventually(Box::new(other)),
+    }
+}
+
+/// Remove `Expr::LabeledAction` annotations recursively so syntactically
+/// identical state/step atoms with different labels intern to the same atom.
+fn strip_labels(expr: &Expr) -> Expr {
+    let b = |e: &Expr| Box::new(strip_labels(e));
+    match expr {
+        Expr::LabeledAction(_, inner) => strip_labels(inner),
+        Expr::Lit(_)
+        | Expr::BigInt(_)
+        | Expr::Unparsed(_)
+        | Expr::Var(_)
+        | Expr::Prime(_)
+        | Expr::OldValue
+        | Expr::JavaTime
+        | Expr::SystemTime
+        | Expr::Any
+        | Expr::EmptyBag
+        | Expr::Unchanged(_) => expr.clone(),
+        Expr::Not(e) => Expr::Not(b(e)),
+        Expr::Neg(e) => Expr::Neg(b(e)),
+        Expr::TransitiveClosure(e) => Expr::TransitiveClosure(b(e)),
+        Expr::ReflexiveTransitiveClosure(e) => Expr::ReflexiveTransitiveClosure(b(e)),
+        Expr::Powerset(e) => Expr::Powerset(b(e)),
+        Expr::Cardinality(e) => Expr::Cardinality(b(e)),
+        Expr::IsFiniteSet(e) => Expr::IsFiniteSet(b(e)),
+        Expr::BigUnion(e) => Expr::BigUnion(b(e)),
+        Expr::Domain(e) => Expr::Domain(b(e)),
+        Expr::Len(e) => Expr::Len(b(e)),
+        Expr::Head(e) => Expr::Head(b(e)),
+        Expr::Tail(e) => Expr::Tail(b(e)),
+        Expr::SeqSet(e) => Expr::SeqSet(b(e)),
+        Expr::PrintT(e) => Expr::PrintT(b(e)),
+        Expr::Permutations(e) => Expr::Permutations(b(e)),
+        Expr::TLCToString(e) => Expr::TLCToString(b(e)),
+        Expr::RandomElement(e) => Expr::RandomElement(b(e)),
+        Expr::TLCGet(e) => Expr::TLCGet(b(e)),
+        Expr::TLCEval(e) => Expr::TLCEval(b(e)),
+        Expr::IsABag(e) => Expr::IsABag(b(e)),
+        Expr::BagToSet(e) => Expr::BagToSet(b(e)),
+        Expr::SetToBag(e) => Expr::SetToBag(b(e)),
+        Expr::BagUnion(e) => Expr::BagUnion(b(e)),
+        Expr::SubBag(e) => Expr::SubBag(b(e)),
+        Expr::BagCardinality(e) => Expr::BagCardinality(b(e)),
+        Expr::Always(e) => Expr::Always(b(e)),
+        Expr::Eventually(e) => Expr::Eventually(b(e)),
+        Expr::EnabledOp(e) => Expr::EnabledOp(b(e)),
+        Expr::And(l, r) => Expr::And(b(l), b(r)),
+        Expr::Or(l, r) => Expr::Or(b(l), b(r)),
+        Expr::Implies(l, r) => Expr::Implies(b(l), b(r)),
+        Expr::Equiv(l, r) => Expr::Equiv(b(l), b(r)),
+        Expr::Eq(l, r) => Expr::Eq(b(l), b(r)),
+        Expr::Neq(l, r) => Expr::Neq(b(l), b(r)),
+        Expr::In(l, r) => Expr::In(b(l), b(r)),
+        Expr::NotIn(l, r) => Expr::NotIn(b(l), b(r)),
+        Expr::Add(l, r) => Expr::Add(b(l), b(r)),
+        Expr::Sub(l, r) => Expr::Sub(b(l), b(r)),
+        Expr::Mul(l, r) => Expr::Mul(b(l), b(r)),
+        Expr::Div(l, r) => Expr::Div(b(l), b(r)),
+        Expr::Mod(l, r) => Expr::Mod(b(l), b(r)),
+        Expr::Exp(l, r) => Expr::Exp(b(l), b(r)),
+        Expr::BitwiseAnd(l, r) => Expr::BitwiseAnd(b(l), b(r)),
+        Expr::ActionCompose(l, r) => Expr::ActionCompose(b(l), b(r)),
+        Expr::Lt(l, r) => Expr::Lt(b(l), b(r)),
+        Expr::Le(l, r) => Expr::Le(b(l), b(r)),
+        Expr::Gt(l, r) => Expr::Gt(b(l), b(r)),
+        Expr::Ge(l, r) => Expr::Ge(b(l), b(r)),
+        Expr::SetRange(l, r) => Expr::SetRange(b(l), b(r)),
+        Expr::Union(l, r) => Expr::Union(b(l), b(r)),
+        Expr::Intersect(l, r) => Expr::Intersect(b(l), b(r)),
+        Expr::SetMinus(l, r) => Expr::SetMinus(b(l), b(r)),
+        Expr::Subset(l, r) => Expr::Subset(b(l), b(r)),
+        Expr::ProperSubset(l, r) => Expr::ProperSubset(b(l), b(r)),
+        Expr::FnApp(l, r) => Expr::FnApp(b(l), b(r)),
+        Expr::FnMerge(l, r) => Expr::FnMerge(b(l), b(r)),
+        Expr::SingleFn(l, r) => Expr::SingleFn(b(l), b(r)),
+        Expr::FunctionSet(l, r) => Expr::FunctionSet(b(l), b(r)),
+        Expr::Append(l, r) => Expr::Append(b(l), b(r)),
+        Expr::Concat(l, r) => Expr::Concat(b(l), b(r)),
+        Expr::SelectSeq(l, r) => Expr::SelectSeq(b(l), b(r)),
+        Expr::Print(l, r) => Expr::Print(b(l), b(r)),
+        Expr::Assert(l, r) => Expr::Assert(b(l), b(r)),
+        Expr::SortSeq(l, r) => Expr::SortSeq(b(l), b(r)),
+        Expr::TLCSet(l, r) => Expr::TLCSet(b(l), b(r)),
+        Expr::BagIn(l, r) => Expr::BagIn(b(l), b(r)),
+        Expr::BagAdd(l, r) => Expr::BagAdd(b(l), b(r)),
+        Expr::BagSub(l, r) => Expr::BagSub(b(l), b(r)),
+        Expr::SqSubseteq(l, r) => Expr::SqSubseteq(b(l), b(r)),
+        Expr::BagOfAll(l, r) => Expr::BagOfAll(b(l), b(r)),
+        Expr::CopiesIn(l, r) => Expr::CopiesIn(b(l), b(r)),
+        Expr::LeadsTo(l, r) => Expr::LeadsTo(b(l), b(r)),
+        Expr::WeakFairness(l, r) => Expr::WeakFairness(b(l), b(r)),
+        Expr::StrongFairness(l, r) => Expr::StrongFairness(b(l), b(r)),
+        Expr::BoxAction(l, r) => Expr::BoxAction(b(l), b(r)),
+        Expr::DiamondAction(l, r) => Expr::DiamondAction(b(l), b(r)),
+        Expr::If(c, t, e) => Expr::If(b(c), b(t), b(e)),
+        Expr::SubSeq(s, a, c) => Expr::SubSeq(b(s), b(a), b(c)),
+        Expr::SetFilter(v, d, p) => Expr::SetFilter(v.clone(), b(d), b(p)),
+        Expr::SetMap(v, d, body) => Expr::SetMap(v.clone(), b(d), b(body)),
+        Expr::Exists(v, d, body) => Expr::Exists(v.clone(), b(d), b(body)),
+        Expr::Forall(v, d, body) => Expr::Forall(v.clone(), b(d), b(body)),
+        Expr::Choose(v, d, body) => Expr::Choose(v.clone(), b(d), b(body)),
+        Expr::ChooseUnbounded(v, body) => Expr::ChooseUnbounded(v.clone(), b(body)),
+        Expr::FnDef(v, d, body) => Expr::FnDef(v.clone(), b(d), b(body)),
+        Expr::Let(v, bind, body) => Expr::Let(v.clone(), b(bind), b(body)),
+        Expr::CustomOp(op, l, r) => Expr::CustomOp(op.clone(), b(l), b(r)),
+        Expr::FnCall(n, args) => Expr::FnCall(n.clone(), args.iter().map(strip_labels).collect()),
+        Expr::Lambda(ps, body) => Expr::Lambda(ps.clone(), b(body)),
+        Expr::QualifiedCall(inst, op, args) => Expr::QualifiedCall(
+            b(inst),
+            op.clone(),
+            args.iter().map(strip_labels).collect(),
+        ),
+        Expr::SetEnum(es) => Expr::SetEnum(es.iter().map(strip_labels).collect()),
+        Expr::Cartesian(es) => Expr::Cartesian(es.iter().map(strip_labels).collect()),
+        Expr::TupleLit(es) => Expr::TupleLit(es.iter().map(strip_labels).collect()),
+        Expr::RecordLit(fs) => {
+            Expr::RecordLit(fs.iter().map(|(k, v)| (k.clone(), strip_labels(v))).collect())
+        }
+        Expr::RecordSet(fs) => {
+            Expr::RecordSet(fs.iter().map(|(k, v)| (k.clone(), strip_labels(v))).collect())
+        }
+        Expr::RecordAccess(r, f) => Expr::RecordAccess(b(r), f.clone()),
+        Expr::TupleAccess(t, i) => Expr::TupleAccess(b(t), *i),
+        Expr::Case(bs) => Expr::Case(
+            bs.iter()
+                .map(|(c, r)| (strip_labels(c), strip_labels(r)))
+                .collect(),
+        ),
+        Expr::Except(base, updates) => Expr::Except(
+            b(base),
+            updates
+                .iter()
+                .map(|(ks, v)| (ks.iter().map(strip_labels).collect(), strip_labels(v)))
+                .collect(),
+        ),
+    }
+}
+
 /// Evaluates the set a quantifier ranges over; it must not depend on the state.
 pub type DomainEval<'a> = dyn FnMut(&Expr) -> Result<Vec<Value>, String> + 'a;
 
@@ -137,17 +296,17 @@ impl Builder<'_, '_> {
             Expr::Always(inner) => {
                 let inner = self.build(inner, positive)?;
                 Ok(if positive {
-                    Ltl::Always(Box::new(inner))
+                    collapse_always(inner)
                 } else {
-                    Ltl::Eventually(Box::new(inner))
+                    collapse_eventually(inner)
                 })
             }
             Expr::Eventually(inner) => {
                 let inner = self.build(inner, positive)?;
                 Ok(if positive {
-                    Ltl::Eventually(Box::new(inner))
+                    collapse_eventually(inner)
                 } else {
-                    Ltl::Always(Box::new(inner))
+                    collapse_always(inner)
                 })
             }
             Expr::LeadsTo(p, q) => {
@@ -213,7 +372,7 @@ impl Builder<'_, '_> {
                     .to_string(),
             );
         }
-        let atom = self.atoms.intern(Atom::State(expr.clone()));
+        let atom = self.atoms.intern(Atom::State(strip_labels(expr)));
         Ok(Ltl::Literal(Literal { atom, positive }))
     }
 
@@ -232,8 +391,8 @@ impl Builder<'_, '_> {
         self.reject_run_dependent(action)?;
         self.reject_run_dependent(subscript)?;
         let atom = self.atoms.intern(Atom::Step {
-            action: action.clone(),
-            subscript: subscript.clone(),
+            action: strip_labels(action),
+            subscript: strip_labels(subscript),
         });
         Ok(Ltl::Literal(Literal { atom, positive }))
     }
@@ -422,6 +581,43 @@ mod tests {
         assert!(
             error.contains("[][A]_v"),
             "a prime outside ENABLED: {error}"
+        );
+    }
+
+    #[test]
+    fn idempotent_modalities_and_labeled_atoms_collapse() {
+        let (formula, atoms) = build(
+            "([][]((l1 :: 1) * step >= 1) \\/ [][]((l2 :: 1) * step >= 1)) /\\ <>([][]((l3 :: 1) * step >= 1))",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            atoms.atoms().len(),
+            1,
+            "labeled atoms differing only in label names must intern to one atom: {:?}",
+            atoms.atoms()
+        );
+        // ~([][]p) collapses to <>~p (not <><>~p), and ~(<>[][]p) collapses to []<>~p
+        assert_eq!(
+            formula,
+            Ltl::Or(vec![
+                Ltl::And(vec![
+                    Ltl::Eventually(Box::new(literal(0, false))),
+                    Ltl::Eventually(Box::new(literal(0, false))),
+                ]),
+                Ltl::Always(Box::new(Ltl::Eventually(Box::new(literal(0, false))))),
+            ])
+        );
+
+        let (f1, _) = build("[]<>[] (x = 1)", true).unwrap();
+        assert_eq!(
+            f1,
+            Ltl::Eventually(Box::new(Ltl::Always(Box::new(literal(0, true)))))
+        );
+        let (f2, _) = build("<>[]<> (x = 1)", true).unwrap();
+        assert_eq!(
+            f2,
+            Ltl::Always(Box::new(Ltl::Eventually(Box::new(literal(0, true)))))
         );
     }
 }

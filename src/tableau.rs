@@ -71,7 +71,107 @@ struct Branch {
     next: FormulaSet,
 }
 
+fn simplify(formula: &Ltl) -> Ltl {
+    match formula {
+        Ltl::True | Ltl::False | Ltl::Literal(_) => formula.clone(),
+        Ltl::Always(inner) => match simplify(inner) {
+            Ltl::True => Ltl::True,
+            Ltl::False => Ltl::False,
+            Ltl::Always(f) => Ltl::Always(f),
+            Ltl::Eventually(box_inner) => match *box_inner {
+                Ltl::Always(f) => Ltl::Eventually(Box::new(Ltl::Always(f))),
+                other => Ltl::Always(Box::new(Ltl::Eventually(Box::new(other)))),
+            },
+            other => Ltl::Always(Box::new(other)),
+        },
+        Ltl::Eventually(inner) => match simplify(inner) {
+            Ltl::True => Ltl::True,
+            Ltl::False => Ltl::False,
+            Ltl::Eventually(f) => Ltl::Eventually(f),
+            Ltl::Always(box_inner) => match *box_inner {
+                Ltl::Eventually(f) => Ltl::Always(Box::new(Ltl::Eventually(f))),
+                other => Ltl::Eventually(Box::new(Ltl::Always(Box::new(other)))),
+            },
+            other => Ltl::Eventually(Box::new(other)),
+        },
+        Ltl::And(parts) => {
+            let mut items = BTreeSet::new();
+            let mut lits = BTreeSet::new();
+            for part in parts {
+                let s = simplify(part);
+                let flat = match s {
+                    Ltl::And(nested) => nested,
+                    other => vec![other],
+                };
+                for item in flat {
+                    match item {
+                        Ltl::True => continue,
+                        Ltl::False => return Ltl::False,
+                        Ltl::Literal(lit) => {
+                            let opposite = Literal {
+                                positive: !lit.positive,
+                                ..lit
+                            };
+                            if lits.contains(&opposite) {
+                                return Ltl::False;
+                            }
+                            lits.insert(lit);
+                            items.insert(Ltl::Literal(lit));
+                        }
+                        other => {
+                            items.insert(other);
+                        }
+                    }
+                }
+            }
+            match items.len() {
+                0 => Ltl::True,
+                1 => items.into_iter().next().unwrap(),
+                _ => Ltl::And(items.into_iter().collect()),
+            }
+        }
+        Ltl::Or(parts) => {
+            let mut items = BTreeSet::new();
+            let mut lits = BTreeSet::new();
+            for part in parts {
+                let s = simplify(part);
+                let flat = match s {
+                    Ltl::Or(nested) => nested,
+                    other => vec![other],
+                };
+                for item in flat {
+                    match item {
+                        Ltl::False => continue,
+                        Ltl::True => return Ltl::True,
+                        Ltl::Literal(lit) => {
+                            let opposite = Literal {
+                                positive: !lit.positive,
+                                ..lit
+                            };
+                            if lits.contains(&opposite) {
+                                return Ltl::True;
+                            }
+                            lits.insert(lit);
+                            items.insert(Ltl::Literal(lit));
+                        }
+                        other => {
+                            items.insert(other);
+                        }
+                    }
+                }
+            }
+            match items.len() {
+                0 => Ltl::False,
+                1 => items.into_iter().next().unwrap(),
+                _ => Ltl::Or(items.into_iter().collect()),
+            }
+        }
+    }
+}
+
 pub fn build(formula: &Ltl) -> Result<Tableau, String> {
+    let simplified = simplify(formula);
+    let formula = &simplified;
     let mut closure = Closure {
         formulas: Vec::new(),
         ids: HashMap::new(),
@@ -524,5 +624,47 @@ mod tests {
         let tableau = build(&recurring).expect("256 eventuality combinations fit the cap");
         assert!(tableau.nodes.len() <= 4096);
         assert!(tableau.nodes.iter().all(|n| !n.successors.is_empty()));
+    }
+
+    #[test]
+    fn nested_idempotent_modalities_and_duplicate_conjuncts_do_not_explode() {
+        // Bug 8: negated (([][]p1 \/ ... \/ [][]p5) /\ <>([][]p6 \/ [][]p7))
+        // collapses <><> -> <> and deduplicates identical branches without exploding.
+        let dup_ev = |atom: usize| {
+            Ltl::Eventually(Box::new(Ltl::Eventually(Box::new(literal(atom, false)))))
+        };
+        let identical = Ltl::Or(vec![
+            Ltl::And((0..5).map(|_| dup_ev(0)).collect()),
+            Ltl::Always(Box::new(Ltl::And(vec![dup_ev(0), dup_ev(0)]))),
+        ]);
+        let tableau_same = build(&identical).expect("deduplicated Bug 8 formula must be tiny");
+        assert!(
+            tableau_same.nodes.len() <= 16,
+            "expected tiny tableau after simplification, got {} nodes",
+            tableau_same.nodes.len()
+        );
+
+        let distinct = Ltl::Or(vec![
+            Ltl::And((0..5).map(dup_ev).collect()),
+            Ltl::Always(Box::new(Ltl::And(vec![dup_ev(5), dup_ev(6)]))),
+        ]);
+        let tableau_distinct =
+            build(&distinct).expect("idempotent <><> -> <> collapse must keep tableau well under cap");
+        assert!(
+            tableau_distinct.nodes.len() <= 512,
+            "expected compact tableau with distinct atoms, got {} nodes",
+            tableau_distinct.nodes.len()
+        );
+
+        // Verify exact semantic equivalence against direct lasso evaluation
+        let mut rng = fastrand::Rng::with_seed(0xBEEF);
+        for _ in 0..200 {
+            let lasso = random_lasso(&mut rng);
+            let runs = Runs {
+                lasso: &lasso,
+                tableau: &tableau_same,
+            };
+            assert_eq!(runs.accepts(), lasso.holds(&identical, 0));
+        }
     }
 }
