@@ -11,7 +11,7 @@ use super::global_state::{
 };
 use super::helpers::{
     Sequence, apply_fn_value, cartesian_product_records, eval_bool, eval_fn, eval_int, eval_record,
-    eval_set, eval_tuple, fn_as_tuple, get_nested, in_set_symbolic, is_symbolic_set_expr,
+    eval_set, eval_tuple, fn_as_tuple, in_set_symbolic, is_symbolic_set_expr, step_except,
     subseq_range, update_nested_value,
 };
 use super::recursive::{
@@ -1266,19 +1266,38 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         }
 
         Expr::Except(f, updates) => {
-            let base = eval(f, env, defs)?;
-            let mut result = base.clone();
+            let mut result = eval(f, env, defs)?;
+            if !result.is_function() {
+                return Err(EvalError::domain_error(
+                    "EXCEPT requires a record, function or sequence",
+                ));
+            }
 
             for (keys, val) in updates {
-                let mut key_vals = Vec::new();
+                let mut cur = &result;
+                let mut key_vals = Vec::with_capacity(keys.len());
+                let mut in_domain = true;
                 for k in keys {
-                    key_vals.push(eval(k, env, defs)?);
+                    let kv = eval(k, env, defs)?;
+                    match step_except(cur, &kv)? {
+                        Some(next) => {
+                            cur = next;
+                            key_vals.push(kv);
+                        }
+                        None => {
+                            in_domain = false;
+                            break;
+                        }
+                    }
+                }
+                if !in_domain {
+                    continue;
                 }
 
-                let old_val = get_nested(&result, &key_vals)?;
+                let old_val = cur.clone();
                 let at_key: Arc<str> = "@".into();
                 let prev_at = env.insert(at_key.clone(), old_val);
-                let v = eval(val, env, defs)?;
+                let v = eval(val, env, defs);
                 match prev_at {
                     Some(old) => {
                         env.insert(at_key, old);
@@ -1287,12 +1306,7 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                         env.remove(&at_key);
                     }
                 }
-
-                if !result.is_function() {
-                    return Err(EvalError::domain_error(
-                        "EXCEPT requires a record, function or sequence",
-                    ));
-                }
+                let v = v?;
                 result = update_nested_value(&result, &key_vals, v)?;
             }
             Ok(result)

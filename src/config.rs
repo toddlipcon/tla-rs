@@ -2471,4 +2471,42 @@ Spec == Init /\\ []([Next]_(<<v>>))
             other => panic!("expected Ok with 1 state, got {other:?}"),
         }
     }
+
+    #[test]
+    fn except_out_of_domain_leaves_value_unchanged() {
+        let module = "\
+---- MODULE M ----
+EXTENDS Integers, Sequences
+VARIABLE v
+Init ==
+  /\\ [x \\in {1, 2} |-> x] = [[x \\in {1, 2} |-> x] EXCEPT ![99] = 1 \\div 0]
+  /\\ [a |-> 1] = [[a |-> 1] EXCEPT ![\"missing\"] = 1 \\div 0]
+  /\\ <<10, 20>> = [<<10, 20>> EXCEPT ![0] = 1 \\div 0, ![3] = 1 \\div 0]
+  /\\ [a |-> [b |-> 1]] = [[a |-> [b |-> 1]] EXCEPT ![\"missing\"][1 \\div 0] = 2]
+  /\\ [x \\in {1, 2} |-> IF x = 1 THEN 9 ELSE 2]
+       = [[x \\in {1, 2} |-> x] EXCEPT ![99] = 0, ![1] = 9]
+  /\\ v = 0
+Next == v' = v
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Ok with 1 state, got {other:?}"),
+        }
+    }
 }

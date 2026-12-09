@@ -471,6 +471,25 @@ pub(crate) fn cartesian_product_records(
     result
 }
 
+pub(crate) fn step_except<'a>(base: &'a Value, key: &Value) -> Result<Option<&'a Value>> {
+    match base {
+        Value::Record(rec) => match key {
+            Value::Str(field) => Ok(rec.get(field)),
+            _ => Ok(None),
+        },
+        Value::Fn(f) => Ok(f.get(key)),
+        Value::Tuple(t) => match key {
+            Value::Int(idx) if *idx >= 1 && (*idx as usize) <= t.len() => {
+                Ok(t.get((*idx - 1) as usize))
+            }
+            _ => Ok(None),
+        },
+        _ => Err(EvalError::domain_error(
+            "EXCEPT requires a record, function or sequence",
+        )),
+    }
+}
+
 pub(crate) fn get_nested(base: &Value, keys: &[Value]) -> Result<Value> {
     if keys.is_empty() {
         return Ok(base.clone());
