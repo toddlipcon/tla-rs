@@ -2393,4 +2393,39 @@ Prop == label5 :: [](v <= 2)
             other => panic!("expected Ok with 3 states, got {other:?}"),
         }
     }
+
+    #[test]
+    fn let_higher_order_operator_params_evaluate_correctly() {
+        let module = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLE v
+Add1(n) == n + 1
+Init == v = (LET Apply(F(_), x) == F(x)
+                 Combine(G(_, _), a, b) == G(a, b)
+             IN Combine(LAMBDA x, y : x + y, Apply(Add1, 1), Apply(LAMBDA z : z * 2, 3)))
+Next == v' = v
+Inv == v = 8
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Ok with 1 state, got {other:?}"),
+        }
+    }
 }

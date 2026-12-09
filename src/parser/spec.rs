@@ -446,10 +446,13 @@ impl Parser {
         }
         self.advance();
         let mut params = Vec::new();
-        while !matches!(self.peek(), Token::RParen | Token::EqEq | Token::Eof) {
+        let mut depth = 1usize;
+        while depth > 0 && !matches!(self.peek(), Token::EqEq | Token::Eof) {
             match self.advance() {
-                Token::Ident(param) => params.push(param),
-                Token::Underscore => params.push("_".into()),
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Ident(param) if depth == 1 => params.push(param),
+                Token::Underscore if depth == 1 => params.push("_".into()),
                 _ => {}
             }
         }
@@ -522,7 +525,7 @@ impl Parser {
         }
     }
 
-    fn parse_var_list(&mut self) -> Result<Vec<Arc<str>>> {
+    pub(super) fn parse_var_list(&mut self) -> Result<Vec<Arc<str>>> {
         let mut vars = Vec::new();
         vars.push(self.parse_param()?);
         while *self.peek() == Token::Comma {
@@ -540,10 +543,13 @@ impl Parser {
                 self.advance();
                 if *self.peek() == Token::LParen {
                     self.advance();
-                    while *self.peek() != Token::RParen && *self.peek() != Token::Eof {
-                        self.advance();
-                    }
-                    if *self.peek() == Token::RParen {
+                    let mut depth = 1usize;
+                    while depth > 0 && *self.peek() != Token::Eof {
+                        match self.peek() {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
                         self.advance();
                     }
                 }

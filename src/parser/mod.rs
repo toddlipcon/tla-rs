@@ -700,6 +700,18 @@ THEN x' = 1 ELSE x' = 2";
         );
     }
 
+    #[test]
+    fn parse_let_higher_order_operator_params() {
+        let unary = parse_expr("LET Apply(F(_), x) == F(x) IN Apply(LAMBDA v : v + 1, 2)").unwrap();
+        assert!(matches!(unary, Expr::Let(..)), "{unary:?}");
+
+        let binary = parse_expr("LET Combine(G(_, _), a, b) == G(a, b) IN Combine(LAMBDA x, y : x + y, 2, 3)").unwrap();
+        assert!(matches!(binary, Expr::Let(..)), "{binary:?}");
+
+        let nested = parse_expr("LET Ho(H(_(_))) == 1 IN Ho(LAMBDA f : 0)").unwrap();
+        assert!(matches!(nested, Expr::Let(..)), "{nested:?}");
+    }
+
     fn conjuncts(e: &Expr) -> usize {
         match e {
             Expr::And(l, r) => conjuncts(l) + conjuncts(r),

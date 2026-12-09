@@ -889,14 +889,14 @@ impl Parser {
                 bindings.push((var, fn_def));
             } else if *self.peek() == Token::LParen {
                 self.advance();
-                let mut params = vec![self.expect_ident()?];
-                while *self.peek() == Token::Comma {
-                    self.advance();
-                    params.push(self.expect_ident()?);
-                }
+                let params = self.parse_var_list()?;
                 self.expect(Token::RParen)?;
                 self.expect(Token::EqEq)?;
-                let body = self.parse_expr()?;
+                let param_scope_start = self.let_scope.len();
+                self.let_scope.extend(params.iter().cloned());
+                let body = self.parse_expr();
+                self.let_scope.truncate(param_scope_start);
+                let body = body?;
                 let fn_val = Expr::TupleLit(params.into_iter().map(Expr::Var).collect());
                 self.let_scope.push(var.clone());
                 bindings.push((
