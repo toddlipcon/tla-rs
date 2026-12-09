@@ -591,7 +591,7 @@ pub fn expr_contains_temporal(expr: &Expr) -> bool {
         | Expr::LeadsTo(_, _)
         | Expr::DiamondAction(_, _) => true,
         Expr::And(l, r) | Expr::Or(l, r) => expr_contains_temporal(l) || expr_contains_temporal(r),
-        Expr::Always(inner) => expr_contains_temporal(inner),
+        Expr::Always(inner) | Expr::LabeledAction(_, inner) => expr_contains_temporal(inner),
         Expr::Forall(_, _, body) | Expr::Exists(_, _, body) => expr_contains_temporal(body),
         _ => false,
     }
@@ -641,7 +641,7 @@ pub fn collect_temporal(
                 collect_temporal(inner, fairness, liveness, quantified, warnings);
             }
         }
-        Expr::BoxAction(inner, _) => {
+        Expr::BoxAction(inner, _) | Expr::LabeledAction(_, inner) => {
             collect_temporal(inner, fairness, liveness, quantified, warnings);
         }
         Expr::Forall(var, domain, body) if expr_contains_temporal(body) => {
@@ -853,6 +853,7 @@ impl Normalizer<'_> {
                 )),
                 Expr::Always(inner) => Some(Expr::Always(Box::new(recurse(inner, bound)))),
                 Expr::Eventually(inner) => Some(Expr::Eventually(Box::new(recurse(inner, bound)))),
+                Expr::LabeledAction(_, inner) => Some(recurse(inner, bound)),
                 _ => None,
             };
             if let Some(rebuilt) = rebuilt {
@@ -945,6 +946,14 @@ impl Normalizer<'_> {
             Expr::FnCall(name, args) if !bound.contains(name) => {
                 self.inline(expr, name, args, locals, bound, depth)
             }
+            Expr::LabeledAction(label, inner) => {
+                let inner = recurse(inner, bound);
+                if has_temporal_operator(&inner) {
+                    inner
+                } else {
+                    Expr::LabeledAction(label.clone(), Box::new(inner))
+                }
+            }
             _ => expr.clone(),
         }
     }
@@ -1011,9 +1020,10 @@ impl Normalizer<'_> {
                 self.require_constant_domains(l)?;
                 self.require_constant_domains(r)
             }
-            Expr::Always(e) | Expr::Eventually(e) | Expr::Not(e) => {
-                self.require_constant_domains(e)
-            }
+            Expr::Always(e)
+            | Expr::Eventually(e)
+            | Expr::Not(e)
+            | Expr::LabeledAction(_, e) => self.require_constant_domains(e),
             Expr::If(c, t, e) => {
                 self.require_constant_domains(c)?;
                 self.require_constant_domains(t)?;
@@ -1064,6 +1074,7 @@ fn wrap_non_temporal(expr: Expr, wrap: &dyn Fn(Expr) -> Expr) -> Expr {
         Expr::DiamondAction(a, v) => Expr::DiamondAction(go(a), go(v)),
         Expr::WeakFairness(v, a) => Expr::WeakFairness(go(v), go(a)),
         Expr::StrongFairness(v, a) => Expr::StrongFairness(go(v), go(a)),
+        Expr::LabeledAction(label, inner) => Expr::LabeledAction(label, go(inner)),
         other => other,
     }
 }
@@ -1101,6 +1112,7 @@ fn negate(expr: Expr) -> Expr {
         Expr::Implies(l, r) => Expr::And(l, Box::new(not(*r))),
         Expr::Forall(var, domain, body) => Expr::Exists(var, domain, Box::new(not(*body))),
         Expr::Exists(var, domain, body) => Expr::Forall(var, domain, Box::new(not(*body))),
+        Expr::LabeledAction(_, inner) => not(*inner),
         other => Expr::Not(Box::new(other)),
     }
 }
@@ -1148,6 +1160,7 @@ fn push_guard(guard: &Expr, body: &Expr) -> Option<Expr> {
                 Box::new(push_guard(guard, inner)?),
             ))
         }
+        Expr::LabeledAction(_, inner) => push_guard(guard, inner),
         _ => None,
     }
 }
@@ -1204,6 +1217,7 @@ fn classify_into(
             parts.push(PropertyPart::Action(expr.clone()));
             Ok(())
         }
+        Expr::LabeledAction(_, inner) => classify_into(inner, mode, levels, parts),
         Expr::Forall(var, domain, body) => {
             let bind = |inner: Expr| Expr::Forall(var.clone(), domain.clone(), Box::new(inner));
             let mut has_liveness = false;
@@ -1267,6 +1281,7 @@ fn liveness_form(expr: &Expr) -> Result<Expr, String> {
         Expr::Implies(_, _) | Expr::If(_, _, _) => unsupported(
             "a temporal formula guarded by a condition on the state (`P => []Q`, `IF P THEN ..`)",
         ),
+        Expr::LabeledAction(_, inner) => liveness_form(inner),
         _ => unsupported("this temporal formula"),
     }
 }

@@ -1827,6 +1827,7 @@ fn expand_action_property(
             }
             Ok(())
         }
+        Expr::LabeledAction(_, inner) => expand_action_property(name, inner, domains, defs, out),
         Expr::BoxAction(action, subscript) => {
             out.push(ActionPropertyCheck {
                 name: name.clone(),

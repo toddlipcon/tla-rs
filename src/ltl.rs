@@ -193,6 +193,7 @@ impl Builder<'_, '_> {
                     positive,
                 )
             }
+            Expr::LabeledAction(_, inner) => self.build(inner, positive),
             _ => Err(format!("unsupported temporal formula: {expr:?}")),
         }
     }

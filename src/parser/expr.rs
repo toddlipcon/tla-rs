@@ -66,27 +66,48 @@ impl Parser {
     }
 
     pub(super) fn consume_label(&mut self) -> Option<Arc<str>> {
-        if let Token::Ident(name) = self.peek().clone()
-            && *self.peek_n(1) == Token::LabelSep
-        {
-            self.advance();
-            self.advance();
-            return Some(name);
+        if let Token::Ident(name) = self.peek().clone() {
+            if *self.peek_n(1) == Token::LabelSep {
+                self.advance();
+                self.advance();
+                return Some(name);
+            }
+            if *self.peek_n(1) == Token::LParen {
+                let mut offset = 2;
+                if matches!(self.peek_n(offset), Token::Ident(_)) {
+                    offset += 1;
+                    while *self.peek_n(offset) == Token::Comma {
+                        offset += 1;
+                        if matches!(self.peek_n(offset), Token::Ident(_)) {
+                            offset += 1;
+                        } else {
+                            return None;
+                        }
+                    }
+                    if *self.peek_n(offset) == Token::RParen
+                        && *self.peek_n(offset + 1) == Token::LabelSep
+                    {
+                        for _ in 0..=(offset + 1) {
+                            self.advance();
+                        }
+                        return Some(name);
+                    }
+                }
+            }
         }
         None
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let bullet = if *self.peek() == Token::Or {
+        let (bullet, first_label) = if *self.peek() == Token::Or {
             let column = self.current_column();
             self.advance();
-            self.consume_label();
-            Some(column)
+            (Some(column), self.consume_label())
         } else {
-            None
+            (None, None)
         };
         let mut item_line = self.current_line();
-        let mut left = self.parse_or_item(bullet)?;
+        let mut left = wrap_with_label(self.parse_or_item(bullet)?, first_label);
         while *self.peek() == Token::Or {
             if self.paren_depth == 0 && self.current_line() != item_line {
                 let column = self.current_column();
@@ -180,14 +201,15 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr> {
         let mut list_anchor = None;
+        let mut first_label = None;
         if *self.peek() == Token::And {
             list_anchor = Some((self.current_column(), self.current_line()));
             self.advance();
-            self.consume_label();
+            first_label = self.consume_label();
         }
         let bulleted = list_anchor.is_some();
         let mut left = if let Some((lc, _)) = list_anchor {
-            self.parse_bullet_item(lc)?
+            wrap_with_label(self.parse_bullet_item(lc)?, first_label)
         } else {
             self.parse_and_conjunct(None)?
         };
@@ -256,9 +278,9 @@ impl Parser {
         if *self.peek() == Token::And {
             let anchor_col = self.current_column();
             self.advance();
-            self.consume_label();
+            let first_label = self.consume_label();
             let first_line = self.current_line();
-            let mut left = self.parse_bullet_item(anchor_col)?;
+            let mut left = wrap_with_label(self.parse_bullet_item(anchor_col)?, first_label);
             while *self.peek() == Token::And {
                 let col = self.current_column();
                 let line = self.current_line();

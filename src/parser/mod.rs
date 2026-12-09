@@ -663,6 +663,43 @@ THEN x' = 1 ELSE x' = 2";
         assert_eq!(disjuncts(body), 2, "got {body:?}");
     }
 
+    #[test]
+    fn labels_in_all_expression_positions_including_parameterized() {
+        let bare = parse_expr("label1 :: x").unwrap();
+        assert!(matches!(bare, Expr::LabeledAction(ref n, _) if n.as_ref() == "label1"));
+
+        let paren_rec = parse_expr("(label4 :: [a |-> FALSE])[\"a\"]").unwrap();
+        assert!(matches!(paren_rec, Expr::FnApp(..)), "{paren_rec:?}");
+
+        let if_cond = parse_expr("IF label5 :: (FALSE <=> FALSE) THEN 1 ELSE 2").unwrap();
+        assert!(matches!(if_cond, Expr::If(..)), "{if_cond:?}");
+
+        let nested_case =
+            parse_expr("CASE label5 :: (label6 :: (ENABLED (FALSE /= FALSE))) -> x").unwrap();
+        assert!(matches!(nested_case, Expr::Case(..)), "{nested_case:?}");
+
+        let param_label = parse_expr("label186(bound184) :: x + 1").unwrap();
+        assert!(
+            matches!(param_label, Expr::LabeledAction(ref n, _) if n.as_ref() == "label186"),
+            "{param_label:?}"
+        );
+
+        let multi_param_label = parse_expr("(label300(a, b, c) :: TRUE)").unwrap();
+        assert!(
+            matches!(multi_param_label, Expr::LabeledAction(ref n, _) if n.as_ref() == "label300"),
+            "{multi_param_label:?}"
+        );
+
+        let except_key = parse_expr("[f EXCEPT ![label78(b) :: 1] = label79 :: 2]").unwrap();
+        assert!(matches!(except_key, Expr::Except(..)), "{except_key:?}");
+
+        let unchanged_labeled = parse_expr("UNCHANGED (label9 :: <<x, y>>)").unwrap();
+        assert!(
+            matches!(unchanged_labeled, Expr::Unchanged(ref vs) if vs.len() == 2),
+            "{unchanged_labeled:?}"
+        );
+    }
+
     fn conjuncts(e: &Expr) -> usize {
         match e {
             Expr::And(l, r) => conjuncts(l) + conjuncts(r),

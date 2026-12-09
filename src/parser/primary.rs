@@ -135,26 +135,30 @@ impl Parser {
                 self.advance();
                 Ok(Expr::OldValue)
             }
-            Token::Ident(name) if name.starts_with("WF_") || name.starts_with("SF_") => {
-                let weak = name.starts_with("WF_");
-                let named: Arc<str> = name[3..].into();
-                self.advance();
-                let subscript = if named.is_empty() {
-                    self.parse_subscript()?
-                } else {
-                    Expr::Var(named)
-                };
-                self.expect(Token::LParen)?;
-                let action = self.parse_expr()?;
-                self.expect(Token::RParen)?;
-                let (subscript, action) = (Box::new(subscript), Box::new(action));
-                Ok(if weak {
-                    Expr::WeakFairness(subscript, action)
-                } else {
-                    Expr::StrongFairness(subscript, action)
-                })
-            }
             Token::Ident(name) => {
+                if let Some(label) = self.consume_label() {
+                    let body = self.parse_expr()?;
+                    return Ok(Expr::LabeledAction(label, Box::new(body)));
+                }
+                if name.starts_with("WF_") || name.starts_with("SF_") {
+                    let weak = name.starts_with("WF_");
+                    let named: Arc<str> = name[3..].into();
+                    self.advance();
+                    let subscript = if named.is_empty() {
+                        self.parse_subscript()?
+                    } else {
+                        Expr::Var(named)
+                    };
+                    self.expect(Token::LParen)?;
+                    let action = self.parse_expr()?;
+                    self.expect(Token::RParen)?;
+                    let (subscript, action) = (Box::new(subscript), Box::new(action));
+                    return Ok(if weak {
+                        Expr::WeakFairness(subscript, action)
+                    } else {
+                        Expr::StrongFairness(subscript, action)
+                    });
+                }
                 self.advance();
                 let overridden = self.overrides_here(&name);
                 if *self.peek() == Token::LParen {
@@ -644,6 +648,9 @@ impl Parser {
                 if !self.constants.contains(&name) && !self.function_names.contains(&name) =>
             {
                 vars.push(name);
+            }
+            Expr::LabeledAction(_, inner) => {
+                self.collect_unchanged_parts(*inner, vars, equations);
             }
             Expr::TupleLit(items) => {
                 for item in items {

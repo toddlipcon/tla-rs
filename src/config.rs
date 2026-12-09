@@ -1205,6 +1205,7 @@ pub fn apply_config(
 fn box_action_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
     match expr {
         Expr::BoxAction(next, _) => out.push((**next).clone()),
+        Expr::LabeledAction(_, inner) => box_action_conjuncts(inner, out),
         Expr::And(l, r) => {
             box_action_conjuncts(l, out);
             box_action_conjuncts(r, out);
@@ -1222,6 +1223,7 @@ fn collect_init(expr: &Expr) -> Option<Expr> {
             (a, None) => a,
             (None, b) => b,
         },
+        Expr::LabeledAction(_, inner) => collect_init(inner),
         other if crate::ast::has_temporal_operator(other) => None,
         other => Some(other.clone()),
     }
@@ -1297,6 +1299,7 @@ fn collect_assumptions(expr: &Expr, out: &mut Vec<Expr>) {
             collect_assumptions(r, out);
         }
         Expr::BoxAction(_, _) | Expr::WeakFairness(_, _) | Expr::StrongFairness(_, _) => {}
+        Expr::LabeledAction(_, inner) => collect_assumptions(inner, out),
         Expr::Forall(var, domain, body) if crate::ast::has_temporal_operator(body) => {
             if let Some(rest) = crate::ast::without_fairness(body)
                 && crate::ast::has_temporal_operator(&rest)
@@ -2340,6 +2343,38 @@ Spec == Init /\\ []([Next]_(<<v>>))
 ====";
         let mut spec = crate::parser::parse(module).unwrap();
         let cfg = parse_cfg("SPECIFICATION Spec").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 3),
+            other => panic!("expected Ok with 3 states, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn labeled_expressions_in_init_next_inv_and_property() {
+        let module = "\
+---- MODULE M ----
+VARIABLE v
+Init == v = (label1 :: 0)
+Next == (label2 :: (v < 2 /\\ v' = v + 1)) \\/ UNCHANGED (label3 :: <<v>>)
+Inv == label4 :: (v >= 0)
+Spec == Init /\\ []([Next]_(<<v>>))
+Prop == label5 :: [](v <= 2)
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop").unwrap();
         let mut domains = Env::new();
         let mut checker_config = CheckerConfig::default();
         apply_config(
