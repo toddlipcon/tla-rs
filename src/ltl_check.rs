@@ -58,95 +58,121 @@ pub struct Model<'a> {
     pub defs: &'a Definitions,
 }
 
-/// The truth of every atom on the state graph: state atoms per state, step atoms
-/// per state-graph edge.
-struct AtomTruth {
-    state: Vec<Option<Vec<bool>>>,
-    step: Vec<Option<Vec<Vec<bool>>>>,
+/// Lazy, memoized truth of every atom on the state graph: each state atom is
+/// evaluated at a state (and each step atom on an edge) only when the tableau
+/// search actually queries it, so unreachable or guarded subformulas (such as
+/// `Q` in `P ~> Q` when `P` never holds) are never evaluated.
+struct AtomTruth<'a> {
+    graph: &'a StateGraph,
+    atoms: &'a AtomTable,
+    bindings: Bindings<'a>,
+    state: Vec<Option<Vec<Option<bool>>>>,
+    step: Vec<Option<Vec<Vec<Option<bool>>>>>,
+    step_subscripts: Vec<Option<Vec<Option<crate::ast::Value>>>>,
 }
 
-impl AtomTruth {
-    fn evaluate(graph: &StateGraph, atoms: &AtomTable, model: &Model<'_>) -> Result<Self> {
-        let Model {
-            vars,
-            constants,
-            defs,
-        } = *model;
+impl<'a> AtomTruth<'a> {
+    fn new(graph: &'a StateGraph, atoms: &'a AtomTable, model: Model<'a>) -> Self {
+        let count = graph.state_count();
         let mut state = Vec::with_capacity(atoms.atoms().len());
         let mut step = Vec::with_capacity(atoms.atoms().len());
+        let mut step_subscripts = Vec::with_capacity(atoms.atoms().len());
         for atom in atoms.atoms() {
             match atom {
-                Atom::State(expr) => {
-                    state.push(Some(crate::liveness::truth(
-                        graph, expr, vars, constants, defs,
-                    )?));
+                Atom::State(_) => {
+                    state.push(Some(vec![None; count]));
                     step.push(None);
+                    step_subscripts.push(None);
                 }
-                Atom::Step { action, subscript } => {
+                Atom::Step { .. } => {
                     state.push(None);
-                    step.push(Some(crate::eval::with_state_vars(vars, || {
-                        step_truth(graph, action, subscript, vars, constants, defs)
-                    })?));
+                    step.push(Some(
+                        (0..count)
+                            .map(|s| vec![None; graph.successors(s).len()])
+                            .collect(),
+                    ));
+                    step_subscripts.push(Some(vec![None; count]));
                 }
             }
         }
-        Ok(Self { state, step })
-    }
-
-    fn holds_at(&self, literal: Literal, state: usize) -> bool {
-        self.state[literal.atom]
-            .as_ref()
-            .is_none_or(|truth| truth[state] == literal.positive)
-    }
-
-    fn holds_on(&self, literal: Literal, state: usize, edge: usize) -> bool {
-        self.step[literal.atom]
-            .as_ref()
-            .is_none_or(|truth| truth[state][edge] == literal.positive)
-    }
-}
-
-/// `[A]_v` on every state-graph edge: an `A` step, or one that leaves `v` unchanged.
-fn step_truth(
-    graph: &StateGraph,
-    action: &Expr,
-    subscript: &Expr,
-    vars: &[Arc<str>],
-    constants: &Env,
-    defs: &Definitions,
-) -> Result<Vec<Vec<bool>>> {
-    let mut bindings = Bindings::new(vars, constants, defs);
-    let mut subscripts = Vec::with_capacity(graph.state_count());
-    for state in graph.states.iter() {
-        bindings.bind(state);
-        subscripts.push(bindings.value(subscript)?);
-    }
-    let mut truth = Vec::with_capacity(graph.state_count());
-    for (from, state) in graph.states.iter().enumerate() {
-        let mut row = Vec::with_capacity(graph.successors(from).len());
-        for (index, edge) in graph.successors(from).iter().enumerate() {
-            let unchanged = match &edge.renamed {
-                None => subscripts[edge.target] == subscripts[from],
-                Some(reached) => {
-                    bindings.bind(reached);
-                    bindings.value(subscript)? == subscripts[from]
-                }
-            };
-            let holds = unchanged || {
-                bindings.bind(state);
-                match graph.step_target(from, index) {
-                    Some(next) => {
-                        bindings.bind_next(next);
-                        bindings.holds(action, "temporal property step")?
-                    }
-                    None => false,
-                }
-            };
-            row.push(holds);
+        Self {
+            graph,
+            atoms,
+            bindings: Bindings::new(model.vars, model.constants, model.defs),
+            state,
+            step,
+            step_subscripts,
         }
-        truth.push(row);
     }
-    Ok(truth)
+
+    fn holds_at(&mut self, literal: Literal, state: usize) -> Result<bool> {
+        let Some(cache) = self.state[literal.atom].as_mut() else {
+            return Ok(true);
+        };
+        if let Some(val) = cache[state] {
+            return Ok(val == literal.positive);
+        }
+        let Atom::State(expr) = &self.atoms.atoms()[literal.atom] else {
+            return Ok(true);
+        };
+        self.bindings.bind(&self.graph.states[state]);
+        let val = self.bindings.holds(expr, "liveness property")?;
+        cache[state] = Some(val);
+        Ok(val == literal.positive)
+    }
+
+    fn subscript_at(
+        &mut self,
+        atom: usize,
+        subscript: &Expr,
+        state: usize,
+    ) -> Result<crate::ast::Value> {
+        let cache = self.step_subscripts[atom]
+            .as_mut()
+            .expect("step atom subscript cache");
+        if let Some(val) = &cache[state] {
+            return Ok(val.clone());
+        }
+        self.bindings.bind(&self.graph.states[state]);
+        let val = self.bindings.value(subscript)?;
+        cache[state] = Some(val.clone());
+        Ok(val)
+    }
+
+    fn holds_on(&mut self, literal: Literal, state: usize, edge_index: usize) -> Result<bool> {
+        if let Some(val) = self.step[literal.atom]
+            .as_ref()
+            .and_then(|rows| rows[state][edge_index])
+        {
+            return Ok(val == literal.positive);
+        }
+        let Atom::Step { action, subscript } = &self.atoms.atoms()[literal.atom] else {
+            return Ok(true);
+        };
+        let from_sub = self.subscript_at(literal.atom, subscript, state)?;
+        let edge = &self.graph.successors(state)[edge_index];
+        let to_sub = match &edge.renamed {
+            None => self.subscript_at(literal.atom, subscript, edge.target)?,
+            Some(reached) => {
+                self.bindings.bind(reached);
+                self.bindings.value(subscript)?
+            }
+        };
+        let holds = (to_sub == from_sub) || {
+            self.bindings.bind(&self.graph.states[state]);
+            match self.graph.step_target(state, edge_index) {
+                Some(next) => {
+                    self.bindings.bind_next(next);
+                    self.bindings.holds(action, "temporal property step")?
+                }
+                None => false,
+            }
+        };
+        if let Some(rows) = self.step[literal.atom].as_mut() {
+            rows[state][edge_index] = Some(holds);
+        }
+        Ok(holds == literal.positive)
+    }
 }
 
 /// The product of `graph` with `tableau`, built breadth-first from the initial
@@ -154,20 +180,31 @@ fn step_truth(
 fn build_product(
     graph: &StateGraph,
     tableau: &Tableau,
-    truth: &AtomTruth,
+    truth: &mut AtomTruth<'_>,
     out_of_time: &dyn Fn() -> bool,
-) -> Option<Product> {
+) -> Result<Option<Product>> {
     let (state_literals, step_literals): (Vec<Vec<Literal>>, Vec<Vec<Literal>>) = tableau
         .nodes
         .iter()
         .map(|node| {
-            node.literals
+            let (mut st, mut sp): (Vec<Literal>, Vec<Literal>) = node
+                .literals
                 .iter()
-                .partition(|l| truth.state[l.atom].is_some())
+                .copied()
+                .partition(|l| truth.state[l.atom].is_some());
+            st.sort_by_key(|l| l.atom);
+            sp.sort_by_key(|l| l.atom);
+            (st, sp)
         })
         .unzip();
-    let consistent =
-        |t: usize, state: usize| state_literals[t].iter().all(|&l| truth.holds_at(l, state));
+    let consistent = |truth: &mut AtomTruth<'_>, t: usize, state: usize| -> Result<bool> {
+        for &l in &state_literals[t] {
+            if !truth.holds_at(l, state)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
     let mut product = Product {
         state: Vec::new(),
         tableau_node: Vec::new(),
@@ -193,7 +230,7 @@ fn build_product(
             continue;
         }
         for &t in &tableau.initial {
-            if consistent(t, state) {
+            if consistent(truth, t, state)? {
                 let (node, is_new) = add(&mut product, state, t);
                 if is_new {
                     product.initial.push(node);
@@ -206,19 +243,23 @@ fn build_product(
     while let Some(node) = queue.pop_front() {
         processed += 1;
         if processed.is_multiple_of(4096) && out_of_time() {
-            return None;
+            return Ok(None);
         }
         let (state, t) = (product.state[node], product.tableau_node[node]);
         let mut out = Vec::new();
         for (edge_index, edge) in graph.successors(state).iter().enumerate() {
-            if !step_literals[t]
-                .iter()
-                .all(|&l| truth.holds_on(l, state, edge_index))
-            {
+            let mut step_ok = true;
+            for &l in &step_literals[t] {
+                if !truth.holds_on(l, state, edge_index)? {
+                    step_ok = false;
+                    break;
+                }
+            }
+            if !step_ok {
                 continue;
             }
             for &next in &tableau.nodes[t].successors {
-                if !consistent(next, edge.target) {
+                if !consistent(truth, next, edge.target)? {
                     continue;
                 }
                 let (target, is_new) = add(&mut product, edge.target, next);
@@ -230,7 +271,7 @@ fn build_product(
         }
         product.edges[node] = out;
     }
-    Some(product)
+    Ok(Some(product))
 }
 
 pub enum Search {
@@ -302,14 +343,28 @@ fn state_formula(formula: &Ltl, atoms: &AtomTable) -> bool {
     }
 }
 
-fn state_holds(formula: &Ltl, truth: &AtomTruth, state: usize) -> bool {
+fn state_holds(formula: &Ltl, truth: &mut AtomTruth<'_>, state: usize) -> Result<bool> {
     match formula {
-        Ltl::True => true,
-        Ltl::False => false,
+        Ltl::True => Ok(true),
+        Ltl::False => Ok(false),
         Ltl::Literal(literal) => truth.holds_at(*literal, state),
-        Ltl::And(parts) => parts.iter().all(|p| state_holds(p, truth, state)),
-        Ltl::Or(parts) => parts.iter().any(|p| state_holds(p, truth, state)),
-        Ltl::Always(_) | Ltl::Eventually(_) => false,
+        Ltl::And(parts) => {
+            for p in parts {
+                if !state_holds(p, truth, state)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Ltl::Or(parts) => {
+            for p in parts {
+                if state_holds(p, truth, state)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Ltl::Always(_) | Ltl::Eventually(_) => Ok(false),
     }
 }
 
@@ -364,67 +419,94 @@ pub fn find_behavior(
     model: &Model<'_>,
     out_of_time: &dyn Fn() -> bool,
 ) -> Result<Search> {
-    let truth = AtomTruth::evaluate(graph, atoms, model)?;
-    for disjunct in &compiled.disjuncts {
-        let Some(product) = build_product(graph, &disjunct.tableau, &truth, out_of_time) else {
-            return Ok(Search::OutOfTime);
-        };
-        if let Some(found) = accepting_lasso(&product, disjunct, &truth, table) {
-            return Ok(found);
+    crate::eval::with_state_vars(model.vars, || {
+        let mut truth = AtomTruth::new(graph, atoms, *model);
+        for disjunct in &compiled.disjuncts {
+            let Some(product) = build_product(graph, &disjunct.tableau, &mut truth, out_of_time)?
+            else {
+                return Ok(Search::OutOfTime);
+            };
+            if let Some(found) = accepting_lasso(&product, disjunct, &mut truth, table)? {
+                return Ok(found);
+            }
         }
-    }
-    Ok(Search::Clean)
+        Ok(Search::Clean)
+    })
 }
 
 fn accepting_lasso(
     product: &Product,
     disjunct: &Disjunct,
-    truth: &AtomTruth,
+    truth: &mut AtomTruth<'_>,
     table: &FairnessTable,
-) -> Option<Search> {
+) -> Result<Option<Search>> {
     let tableau = &disjunct.tableau;
-    let allowed: HashSet<usize> = (0..product.node_count())
-        .filter(|&n| {
-            disjunct
-                .persistent
-                .iter()
-                .all(|p| state_holds(p, truth, product.state[n]))
-        })
-        .collect();
+    let mut allowed = HashSet::new();
+    for n in 0..product.node_count() {
+        let mut ok = true;
+        for p in &disjunct.persistent {
+            if !state_holds(p, truth, product.state[n])? {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            allowed.insert(n);
+        }
+    }
     for component in table.fair_components(product, &allowed) {
-        let eventualities = (0..tableau.eventualities).map(|k| {
-            component
+        let mut must_visit = Vec::with_capacity(tableau.eventualities + disjunct.recurring.len());
+        let mut missing = false;
+        for k in 0..tableau.eventualities {
+            match component
                 .iter()
                 .copied()
                 .find(|&n| tableau.nodes[product.tableau_node[n]].fulfills[k])
-        });
-        let recurrences = disjunct.recurring.iter().map(|p| {
-            component
-                .iter()
-                .copied()
-                .find(|&n| state_holds(p, truth, product.state[n]))
-        });
-        let Some(must_visit) = eventualities
-            .chain(recurrences)
-            .collect::<Option<Vec<usize>>>()
-        else {
+            {
+                Some(n) => must_visit.push(n),
+                None => {
+                    missing = true;
+                    break;
+                }
+            }
+        }
+        if missing {
             continue;
-        };
+        }
+        for p in &disjunct.recurring {
+            let mut found = None;
+            for &n in &component {
+                if state_holds(p, truth, product.state[n])? {
+                    found = Some(n);
+                    break;
+                }
+            }
+            match found {
+                Some(n) => must_visit.push(n),
+                None => {
+                    missing = true;
+                    break;
+                }
+            }
+        }
+        if missing {
+            continue;
+        }
         let cycle = table.witness_cycle(product, &component, &must_visit);
         let everywhere = vec![true; product.node_count()];
         let (_, parent) = reach_within(product, &product.initial, &everywhere);
         let prefix = path_back(&parent, cycle[0]);
         let fairness = table.fairness_info(product, &cycle);
         let project = |nodes: Vec<usize>| nodes.into_iter().map(|n| product.state[n]).collect();
-        return Some(Search::Violation(
+        return Ok(Some(Search::Violation(
             LassoIndices {
                 prefix: project(prefix),
                 cycle: project(cycle),
             },
             fairness,
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

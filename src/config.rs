@@ -2630,4 +2630,36 @@ Spec == Init /\\ []([Next]_(<<x>>))
             "expected Inv=FALSE violation (matching TLC), got {result:?}"
         );
     }
+
+    #[test]
+    fn liveness_skips_evaluating_unreachable_consequent_atoms() {
+        let module = "\
+---- MODULE M ----
+EXTENDS Integers, Sequences
+VARIABLE x, step
+Init == x = FALSE /\\ step = 0
+Next == UNCHANGED <<x, step>>
+Spec == Init /\\ []([Next]_(<<x, step>>))
+Prop == x ~> (([](ENABLED x) ~> (<<1, 2>>[step] = 1)))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nPROPERTY Prop").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected vacuous Prop to pass without evaluating <<1, 2>>[0], got {other:?}"),
+        }
+    }
 }
