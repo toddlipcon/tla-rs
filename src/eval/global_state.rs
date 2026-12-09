@@ -123,7 +123,7 @@ pub(crate) fn is_rigid_name(name: &Arc<str>) -> bool {
 }
 
 thread_local! {
-    static SYMBOLIC_INTEGERS: Cell<bool> = const { Cell::new(false) };
+    static SYMBOLIC_INTEGERS: Cell<bool> = const { Cell::new(true) };
 }
 
 pub fn set_symbolic_integers(on: bool) {

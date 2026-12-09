@@ -2662,4 +2662,36 @@ Prop == x ~> (([](ENABLED x) ~> (<<1, 2>>[step] = 1)))
             other => panic!("expected vacuous Prop to pass without evaluating <<1, 2>>[0], got {other:?}"),
         }
     }
+
+    #[test]
+    fn nat_and_int_are_infinite_symbolic_sets_by_default() {
+        let module = "\
+---- MODULE M ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 1000
+Next == x' = x
+Inv == ~IsFiniteSet(Int) /\\ ~IsFiniteSet(Nat) /\\ x \\in Nat /\\ (-500) \\in Int
+Spec == Init /\\ []([Next]_(<<x>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Nat/Int symbolic infinite semantics by default, got {other:?}"),
+        }
+    }
 }

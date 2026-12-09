@@ -128,7 +128,7 @@ impl Default for CheckerConfig {
             view: None,
             allow_unassigned_stutter: false,
             use_inference_engine: false,
-            symbolic_integers: false,
+            symbolic_integers: true,
             max_powerset: 20,
             max_permutations: 10,
             max_subbag_copies: 20,
