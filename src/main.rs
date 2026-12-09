@@ -12,7 +12,7 @@ use tla_checker::Source;
 use tla_checker::ast::{Env, Spec, Value};
 use tla_checker::checker::{
     CheckResult, CheckStats, CheckerConfig, LivenessEngine, PrepareSpecError,
-    PropertyViolationKind, check, check_result_to_json, eval_error_to_diagnostic,
+    PropertyViolationKind, SuccessorCheck, check, check_result_to_json, eval_error_to_diagnostic,
     format_eval_error, format_trace_with_actions, format_trace_with_diffs, prepare_spec,
     unchecked_predicate_warning, write_trace_json,
 };
@@ -28,6 +28,114 @@ use tla_checker::export::DotMode;
 use tla_checker::interactive::{run_interactive, run_interactive_replay, run_presentation};
 use tla_checker::parser::parse_with_warnings;
 use tla_checker::scenario::{execute_scenario_with, format_scenario_result, parse_scenario};
+
+const TLC_EXIT_VIOLATION_ASSUMPTION: u8 = 10;
+const TLC_EXIT_VIOLATION_DEADLOCK: u8 = 11;
+const TLC_EXIT_VIOLATION_SAFETY: u8 = 12;
+const TLC_EXIT_VIOLATION_LIVENESS: u8 = 13;
+const TLC_EXIT_VIOLATION_ASSERT: u8 = 14;
+const TLC_EXIT_FAILURE_SPEC_EVAL: u8 = 75;
+const TLC_EXIT_FAILURE_SAFETY_EVAL: u8 = 76;
+const TLC_EXIT_FAILURE_LIVENESS_EVAL: u8 = 77;
+const TLC_EXIT_ERROR_SPEC_PARSE: u8 = 150;
+const TLC_EXIT_ERROR_CONFIG_PARSE: u8 = 151;
+
+fn compat_exit_code(tlc_compat: bool, tlc_code: u8) -> ExitCode {
+    if tlc_compat {
+        ExitCode::from(tlc_code)
+    } else if tlc_code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn eval_error_tlc_code(err: &tla_checker::eval::EvalError, default_code: u8) -> u8 {
+    if err.is_assertion_failed() {
+        TLC_EXIT_VIOLATION_ASSERT
+    } else if err.is_parse_error() {
+        TLC_EXIT_ERROR_SPEC_PARSE
+    } else {
+        default_code
+    }
+}
+
+fn prepare_error_tlc_code(error: &PrepareSpecError) -> u8 {
+    match error {
+        PrepareSpecError::AssumeViolation(_) => TLC_EXIT_VIOLATION_ASSUMPTION,
+        PrepareSpecError::AssumeError(_, e) | PrepareSpecError::InstanceError(e) => {
+            eval_error_tlc_code(e, TLC_EXIT_FAILURE_SPEC_EVAL)
+        }
+        PrepareSpecError::ModuleParse(_) => TLC_EXIT_ERROR_SPEC_PARSE,
+        PrepareSpecError::LivenessProperty(_) => TLC_EXIT_FAILURE_LIVENESS_EVAL,
+        PrepareSpecError::MissingConstants(_)
+        | PrepareSpecError::NonModelValueSymmetry(_, _)
+        | PrepareSpecError::RefinementConfigError(_)
+        | PrepareSpecError::ConstantSubstitution(_) => TLC_EXIT_ERROR_CONFIG_PARSE,
+    }
+}
+
+fn check_result_exit_code(
+    result: &CheckResult,
+    config: &CheckerConfig,
+    tlc_compat: bool,
+) -> ExitCode {
+    match result {
+        CheckResult::Ok(stats) => {
+            if stats.violation_count > 0 {
+                compat_exit_code(tlc_compat, TLC_EXIT_VIOLATION_SAFETY)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        CheckResult::InvariantViolation(_, _)
+        | CheckResult::RefinementViolation(_, _)
+        | CheckResult::PropertyViolation(_, _) => {
+            compat_exit_code(tlc_compat, TLC_EXIT_VIOLATION_SAFETY)
+        }
+        CheckResult::LivenessViolation(_, _) => {
+            compat_exit_code(tlc_compat, TLC_EXIT_VIOLATION_LIVENESS)
+        }
+        CheckResult::Deadlock(_, _, _) => {
+            compat_exit_code(tlc_compat, TLC_EXIT_VIOLATION_DEADLOCK)
+        }
+        CheckResult::InitError(e) | CheckResult::NextError(e, _, _, _) => {
+            compat_exit_code(tlc_compat, eval_error_tlc_code(e, TLC_EXIT_FAILURE_SPEC_EVAL))
+        }
+        CheckResult::SuccessorError(check, e, _, _, _) => {
+            let base = match check {
+                SuccessorCheck::ActionProperty => TLC_EXIT_FAILURE_SAFETY_EVAL,
+                _ => TLC_EXIT_FAILURE_SPEC_EVAL,
+            };
+            compat_exit_code(tlc_compat, eval_error_tlc_code(e, base))
+        }
+        CheckResult::InvariantError(e, _, _, _) => compat_exit_code(
+            tlc_compat,
+            eval_error_tlc_code(e, TLC_EXIT_FAILURE_SAFETY_EVAL),
+        ),
+        CheckResult::LivenessError(error, _) => compat_exit_code(
+            tlc_compat,
+            eval_error_tlc_code(&error.error, TLC_EXIT_FAILURE_LIVENESS_EVAL),
+        ),
+        CheckResult::MaxStatesExceeded(stats) => {
+            if config.quick_mode {
+                if stats.violation_count > 0 {
+                    compat_exit_code(tlc_compat, TLC_EXIT_VIOLATION_SAFETY)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            } else {
+                compat_exit_code(tlc_compat, TLC_EXIT_FAILURE_SPEC_EVAL)
+            }
+        }
+        CheckResult::MaxDepthExceeded(_)
+        | CheckResult::MaxTimeExceeded(_)
+        | CheckResult::NoInitialStates => compat_exit_code(tlc_compat, TLC_EXIT_FAILURE_SPEC_EVAL),
+        CheckResult::PrepareError(error) => {
+            compat_exit_code(tlc_compat, prepare_error_tlc_code(error))
+        }
+    }
+}
 
 fn is_likely_subcommand(arg: &str) -> bool {
     ["check", "run", "verify", "parse", "lint", "test"].contains(&arg.to_lowercase().as_str())
@@ -354,6 +462,7 @@ fn main() -> ExitCode {
     let mut sweep: Option<(Arc<str>, Vec<Value>)> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut cli_allow_deadlock = false;
+    let mut tlc_compat = false;
     #[cfg(not(target_arch = "wasm32"))]
     let mut interactive_mode = false;
     #[cfg(not(target_arch = "wasm32"))]
@@ -541,6 +650,9 @@ fn main() -> ExitCode {
             }
             "--json" => {
                 config.json_output = true;
+            }
+            "--tlc-compat" => {
+                tlc_compat = true;
             }
             "--continue" => {
                 config.continue_on_violation = true;
@@ -738,6 +850,9 @@ fn main() -> ExitCode {
                 println!("  --verbose, -v              Verbose output (show more details)");
                 println!("  -vv                        Debug output (show all details)");
                 println!("  --json                     Output results in JSON format");
+                println!(
+                    "  --tlc-compat               Emit TLC-compatible exit codes and distinct state counts"
+                );
                 println!("  --continue                 Continue past invariant violations");
                 println!("  --count-satisfying NAME    Count states satisfying a definition");
                 println!("                             (can be specified multiple times)");
@@ -841,7 +956,7 @@ fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("failed to read {}: {}", spec_path, e);
-            return ExitCode::FAILURE;
+            return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_SPEC_PARSE);
         }
     };
 
@@ -873,7 +988,7 @@ fn main() -> ExitCode {
                 diag = diag.with_help(help);
             }
             eprintln!("{}", diag.render_colored(&source, &colors));
-            return ExitCode::FAILURE;
+            return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_SPEC_PARSE);
         }
     };
 
@@ -884,7 +999,7 @@ fn main() -> ExitCode {
             "{}",
             Diagnostic::error(message).render_colored(&source, &colors)
         );
-        return ExitCode::FAILURE;
+        return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_SPEC_PARSE);
     }
 
     let unparsed_definitions: Vec<String> = spec
@@ -909,14 +1024,14 @@ fn main() -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("failed to read config {}: {}", cfg_file.display(), e);
-                return ExitCode::FAILURE;
+                return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_CONFIG_PARSE);
             }
         };
         let tlc_cfg = match parse_cfg(&cfg_input) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("error parsing {}: {}", cfg_file.display(), e);
-                return ExitCode::FAILURE;
+                return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_CONFIG_PARSE);
             }
         };
         override_constants = tlc_cfg
@@ -937,7 +1052,7 @@ fn main() -> ExitCode {
             Ok(spec) => spec,
             Err(e) => {
                 eprintln!("error applying {}: {}", cfg_file.display(), e);
-                return ExitCode::FAILURE;
+                return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_CONFIG_PARSE);
             }
         };
         let cli_symmetry = config.symmetric_constants.clone();
@@ -957,7 +1072,7 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("error applying {}: {}", cfg_file.display(), e);
-                return ExitCode::FAILURE;
+                return compat_exit_code(tlc_compat, TLC_EXIT_ERROR_CONFIG_PARSE);
             }
         }
         if config.verbosity >= 2 && !config.json_output {
@@ -1161,18 +1276,11 @@ fn main() -> ExitCode {
         tla_checker::report_profiling_stats();
     }
 
+    let final_exit = check_result_exit_code(&result, &config, tlc_compat);
+
     if config.json_output {
         println!("{}", check_result_to_json(&result, &spec));
-        return match &result {
-            CheckResult::Ok(stats) | CheckResult::MaxStatesExceeded(stats)
-                if config.quick_mode && stats.violation_count == 0 =>
-            {
-                ExitCode::SUCCESS
-            }
-            CheckResult::Ok(stats) if stats.violation_count > 0 => ExitCode::FAILURE,
-            CheckResult::Ok(_) => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        };
+        return final_exit;
     }
 
     if let Some(ref trace_path) = config.trace_json_path {
@@ -1332,11 +1440,18 @@ fn main() -> ExitCode {
             println!("  Transitions: {}", stats.transitions);
             println!("  Max depth: {}", stats.max_depth_reached);
             println!("  Time: {:.3}s", stats.elapsed_secs);
-            if stats.violation_count > 0 {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
+            if tlc_compat && stats.violation_count == 0 {
+                let generated = if stats.states_explored == 0 {
+                    0
+                } else {
+                    stats.transitions.max(stats.states_explored)
+                };
+                println!(
+                    "{} states generated, {} distinct states found, 0 states left on queue.",
+                    generated, stats.states_explored
+                );
             }
+            final_exit
         }
         CheckResult::InvariantViolation(cex, stats) => {
             let inv_name = spec
@@ -1361,7 +1476,7 @@ fn main() -> ExitCode {
             println!("  States explored: {}", stats.states_explored);
             println!("  Transitions: {}", stats.transitions);
             println!("  Time: {:.3}s", stats.elapsed_secs);
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::RefinementViolation(violation, stats) => {
             if violation.at_init {
@@ -1391,7 +1506,7 @@ fn main() -> ExitCode {
                 println!();
                 print_violations_before_end(&stats);
             }
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::LivenessViolation(violation, stats) => {
             println!("Liveness property violated: {}", violation.property);
@@ -1420,7 +1535,7 @@ fn main() -> ExitCode {
                 println!();
                 print_violations_before_end(&stats);
             }
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::PropertyViolation(violation, stats) => {
             match violation.kind {
@@ -1448,7 +1563,7 @@ fn main() -> ExitCode {
                 println!();
                 print_violations_before_end(&stats);
             }
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::Deadlock(trace, actions, stats) => {
             println!("Deadlock detected!");
@@ -1469,13 +1584,13 @@ fn main() -> ExitCode {
                 print_violations_before_end(&stats);
             }
             println!("Use --allow-deadlock to suppress this error.");
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::InitError(e) => {
             let diag =
                 eval_error_to_diagnostic(&e).with_note("error occurred while evaluating Init");
             eprintln!("{}", diag.render_colored(&source, &colors));
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::SuccessorError(check, e, trace, actions, _) => {
             let diag = eval_error_to_diagnostic(&e).with_note(format!(
@@ -1488,7 +1603,7 @@ fn main() -> ExitCode {
                 "{}",
                 format_trace_with_actions(&trace, &actions, &spec.vars)
             );
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::NextError(e, trace, actions, _) => {
             let diag =
@@ -1499,7 +1614,7 @@ fn main() -> ExitCode {
                 "{}",
                 format_trace_with_actions(&trace, &actions, &spec.vars)
             );
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::InvariantError(e, trace, actions, _) => {
             let diag =
@@ -1510,7 +1625,7 @@ fn main() -> ExitCode {
                 "{}",
                 format_trace_with_actions(&trace, &actions, &spec.vars)
             );
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::LivenessError(error, stats) => {
             let note = match &error.property {
@@ -1530,7 +1645,7 @@ fn main() -> ExitCode {
                 println!();
                 print_violations_before_end(&stats);
             }
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::MaxStatesExceeded(stats) => {
             if config.quick_mode {
@@ -1548,11 +1663,7 @@ fn main() -> ExitCode {
                     "  --max-states {}   Explore more states",
                     config.max_states * 2
                 );
-                if stats.violation_count > 0 {
-                    ExitCode::FAILURE
-                } else {
-                    ExitCode::SUCCESS
-                }
+                final_exit
             } else {
                 println!("State limit reached ({} states)", config.max_states);
                 println!();
@@ -1573,7 +1684,7 @@ fn main() -> ExitCode {
                 println!(
                     "  --symmetry NAME      Enable symmetry reduction (e.g. --symmetry Serials)"
                 );
-                ExitCode::FAILURE
+                final_exit
             }
         }
         CheckResult::MaxDepthExceeded(stats) => {
@@ -1587,7 +1698,7 @@ fn main() -> ExitCode {
                 print_violations_before_end(&stats);
             }
             println!("Increase with --max-depth N");
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::MaxTimeExceeded(stats) => {
             println!("Time limit exceeded ({:.3}s)", stats.elapsed_secs);
@@ -1599,7 +1710,7 @@ fn main() -> ExitCode {
                 println!();
                 print_violations_before_end(&stats);
             }
-            ExitCode::FAILURE
+            final_exit
         }
         CheckResult::NoInitialStates => {
             let mut diag = Diagnostic::error("no initial states found");
@@ -1627,9 +1738,12 @@ fn main() -> ExitCode {
                     diag.with_help("verify Init predicate can be satisfied with the given domains");
             }
             eprintln!("{}", diag.render_colored(&source, &colors));
-            ExitCode::FAILURE
+            final_exit
         }
-        CheckResult::PrepareError(error) => report_prepare_error(error, &source, &colors),
+        CheckResult::PrepareError(error) => {
+            let _ = report_prepare_error(error, &source, &colors);
+            final_exit
+        }
     }
 }
 

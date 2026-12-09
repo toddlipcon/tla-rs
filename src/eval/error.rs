@@ -127,6 +127,18 @@ impl EvalError {
         }
     }
 
+    pub fn is_assertion_failed(&self) -> bool {
+        matches!(self, Self::DomainError { message, .. } if message.starts_with("Assertion failed:"))
+    }
+
+    pub fn is_parse_error(&self) -> bool {
+        matches!(
+            self,
+            Self::DomainError { message, .. }
+                if message.contains("is defined, but its definition did not parse:")
+        )
+    }
+
     pub fn with_span(mut self, span: Span) -> Self {
         match &mut self {
             Self::UndefinedVar { span: s, .. }
