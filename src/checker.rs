@@ -80,6 +80,9 @@ pub struct CheckerConfig {
     /// Which liveness checker runs: the property-shape checks, or the tableau of
     /// the negated property (any temporal formula, with TLC's classification).
     pub liveness_engine: LivenessEngine,
+    /// Match TLC's CLI/cfg conventions: emit TLC exit codes and state counts,
+    /// and do not auto-detect `Inv*` invariants when a cfg omits `INVARIANT`.
+    pub tlc_compat: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,6 +138,7 @@ impl Default for CheckerConfig {
             check_refinement: None,
             properties: Vec::new(),
             liveness_engine: LivenessEngine::default(),
+            tlc_compat: false,
         }
     }
 }

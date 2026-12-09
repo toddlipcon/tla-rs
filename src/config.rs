@@ -1031,19 +1031,25 @@ pub fn apply_config(
     }
 
     if cfg.invariants.is_empty() {
-        let detected: Vec<&str> = spec
-            .invariant_names
-            .iter()
-            .flatten()
-            .map(|n| n.as_ref())
-            .collect();
-        if !detected.is_empty() {
-            warnings.push(format!(
-                "{} checked as invariant(s) because of the Inv/TypeOK/NotSolved naming convention; \
-                 the cfg has no INVARIANT section, and TLC would check none of them. List them \
-                 under INVARIANT to match TLC",
-                detected.join(", ")
-            ));
+        if checker_config.tlc_compat {
+            checker_config.cfg_invariants = true;
+            spec.invariants.clear();
+            spec.invariant_names.clear();
+        } else {
+            let detected: Vec<&str> = spec
+                .invariant_names
+                .iter()
+                .flatten()
+                .map(|n| n.as_ref())
+                .collect();
+            if !detected.is_empty() {
+                warnings.push(format!(
+                    "{} checked as invariant(s) because of the Inv/TypeOK/NotSolved naming convention; \
+                     the cfg has no INVARIANT section, and TLC would check none of them. List them \
+                     under INVARIANT to match TLC",
+                    detected.join(", ")
+                ));
+            }
         }
     } else {
         checker_config.cfg_invariants = true;

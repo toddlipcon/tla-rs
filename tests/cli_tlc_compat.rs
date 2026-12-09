@@ -190,3 +190,42 @@ Prop == <>((1 \div 0) = 0)
     );
     assert_eq!(out.status.code(), Some(151), "Config error -> 151");
 }
+
+#[test]
+fn tlc_compat_cfg_without_invariant_skips_auto_detected_inv_but_keeps_property() {
+    let tla = r#"---- MODULE Spec ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == FALSE
+GoodProp == [](x = 0)
+BadProp == [](x = 1)
+Spec == Init /\ [][Next]_x
+===="#;
+
+    // With --tlc-compat and a cfg omitting INVARIANT, undeclared `Inv` is NOT checked.
+    let out = run_spec(
+        tla,
+        Some("SPECIFICATION Spec\nPROPERTY GoodProp\n"),
+        &["--tlc-compat"],
+    );
+    assert_eq!(out.status.code(), Some(0), "undeclared Inv must be skipped under --tlc-compat");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("naming convention"),
+        "should not warn about naming convention under --tlc-compat: {stderr}"
+    );
+
+    // Safety []P from PROPERTY is still checked even when cfg omits INVARIANT.
+    let out = run_spec(
+        tla,
+        Some("SPECIFICATION Spec\nPROPERTY BadProp\n"),
+        &["--tlc-compat"],
+    );
+    assert_eq!(out.status.code(), Some(12), "PROPERTY []P violation -> 12");
+
+    // Without --tlc-compat, existing auto-detection of `Inv` is preserved.
+    let default_out = run_spec(tla, Some("SPECIFICATION Spec\nPROPERTY GoodProp\n"), &[]);
+    assert_eq!(default_out.status.code(), Some(1));
+}

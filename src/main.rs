@@ -653,6 +653,7 @@ fn main() -> ExitCode {
             }
             "--tlc-compat" => {
                 tlc_compat = true;
+                config.tlc_compat = true;
             }
             "--continue" => {
                 config.continue_on_violation = true;
