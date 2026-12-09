@@ -738,6 +738,9 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
             if e < 0 {
                 return Err(EvalError::domain_error("negative exponent"));
             }
+            if b == 0 && e == 0 {
+                return Err(EvalError::domain_error("0^0 is undefined"));
+            }
             let exponent = u32::try_from(e)
                 .map_err(|_| EvalError::domain_error("integer overflow in exponentiation"))?;
             b.checked_pow(exponent)

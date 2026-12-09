@@ -569,6 +569,36 @@ mod tests {
     }
 
     #[test]
+    fn eval_exp_zero_to_zero_is_undefined() {
+        let d = defs();
+        let mut env = Env::new();
+        let zero_zero = eval(
+            &Expr::Exp(Box::new(lit_int(0)), Box::new(lit_int(0))),
+            &mut env,
+            &d,
+        );
+        assert!(zero_zero.is_err(), "0^0 must be undefined, got {zero_zero:?}");
+        assert_eq!(
+            eval(
+                &Expr::Exp(Box::new(lit_int(0)), Box::new(lit_int(3))),
+                &mut env,
+                &d
+            )
+            .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            eval(
+                &Expr::Exp(Box::new(lit_int(5)), Box::new(lit_int(0))),
+                &mut env,
+                &d
+            )
+            .unwrap(),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
     fn eval_variable_lookup() {
         let d = defs();
         let mut env = Env::new();
