@@ -454,14 +454,43 @@ impl Parser {
     }
 
     fn parse_maps_to(&mut self) -> Result<Expr> {
-        let left = self.parse_range()?;
+        let left = self.parse_set_op()?;
         if *self.peek() == Token::ColonGt {
             self.advance();
-            let right = self.parse_range()?;
+            let right = self.parse_set_op()?;
             Ok(Expr::SingleFn(Box::new(left), Box::new(right)))
         } else {
             Ok(left)
         }
+    }
+
+    /// `\union`/`\cup`, `\intersect`/`\cap`, and `\` have TLA+ precedence 8–8
+    /// (Specifying Systems, Table 6), strictly lower than `..` (9–9) and
+    /// `\X`/`\times` (10–13), so `A \ B \X C` parses as `A \ (B \X C)` and
+    /// `1..2 \union 3..4` parses as `(1..2) \union (3..4)`.
+    pub(super) fn parse_set_op(&mut self) -> Result<Expr> {
+        let mut left = self.parse_range()?;
+        loop {
+            match self.peek() {
+                Token::Union => {
+                    self.advance();
+                    let right = self.parse_range()?;
+                    left = Expr::Union(Box::new(left), Box::new(right));
+                }
+                Token::Intersect => {
+                    self.advance();
+                    let right = self.parse_range()?;
+                    left = Expr::Intersect(Box::new(left), Box::new(right));
+                }
+                Token::SetMinus => {
+                    self.advance();
+                    let right = self.parse_range()?;
+                    left = Expr::SetMinus(Box::new(left), Box::new(right));
+                }
+                _ => break,
+            }
+        }
+        Ok(left)
     }
 
     pub(super) fn parse_range(&mut self) -> Result<Expr> {
@@ -489,21 +518,6 @@ impl Parser {
                     self.advance();
                     let right = self.parse_modulo()?;
                     left = Expr::Sub(Box::new(left), Box::new(right));
-                }
-                Token::Union => {
-                    self.advance();
-                    let right = self.parse_modulo()?;
-                    left = Expr::Union(Box::new(left), Box::new(right));
-                }
-                Token::Intersect => {
-                    self.advance();
-                    let right = self.parse_modulo()?;
-                    left = Expr::Intersect(Box::new(left), Box::new(right));
-                }
-                Token::SetMinus => {
-                    self.advance();
-                    let right = self.parse_modulo()?;
-                    left = Expr::SetMinus(Box::new(left), Box::new(right));
                 }
                 Token::Times => {
                     self.advance();

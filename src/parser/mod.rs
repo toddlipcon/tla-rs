@@ -1263,4 +1263,75 @@ THEN x' = 1 ELSE x' = 2";
         assert_eq!(spec.vars[0].as_ref(), "count");
         assert_eq!(spec.invariants.len(), 1);
     }
+
+    #[test]
+    fn set_ops_bind_looser_than_cartesian_product_and_range() {
+        use crate::ast::{Env, Value};
+        use crate::eval::{Definitions, eval};
+
+        let eval_expr = |src: &str| {
+            let expr = parse_expr(src).unwrap_or_else(|e| panic!("failed to parse `{src}`: {e}"));
+            let mut env = Env::new();
+            let defs = Definitions::new();
+            eval(&expr, &mut env, &defs).unwrap_or_else(|e| panic!("failed to eval `{src}`: {e}"))
+        };
+
+        // Bug 5: \X / \times binds tighter than \, \union/\cup, \intersect/\cap
+        assert_eq!(
+            eval_expr(r"{<<1, 2>>} \ {1} \X {2} = {}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{<<1, 2>>} \union {1} \X {2} = {<<1, 2>>}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{<<1, 2>>} \intersect {1} \X {2} = {<<1, 2>>}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{<<1, 2>>} \cup {1} \times {2} = {<<1, 2>>}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{<<1, 2>>} \cap {1} \times {2} = {<<1, 2>>}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{1} \X {2} \union {<<3, 4>>} = {<<1, 2>>, <<3, 4>>}"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_expr(r"{1} \X {2} \X {3} = {<<1, 2, 3>>}"),
+            Value::Bool(true)
+        );
+
+        // Range `..` (9-9) binds tighter than set ops (8-8), looser than `+` (10-10)
+        assert_eq!(
+            eval_expr(r"1..2 \union 3..4 = {1, 2, 3, 4}"),
+            Value::Bool(true)
+        );
+        assert_eq!(eval_expr(r"1..3 \ {2} = {1, 3}"), Value::Bool(true));
+        assert_eq!(
+            eval_expr(r"1..3 \intersect 2..4 = {2, 3}"),
+            Value::Bool(true)
+        );
+        assert_eq!(eval_expr(r"1..2 + 1 = {1, 2, 3}"), Value::Bool(true));
+
+        // Quantifier and CHOOSE domains parse set ops and Cartesian products cleanly
+        assert_eq!(
+            eval_expr(r"\E a \in {<<1, 2>>} \ {1} \X {2} : TRUE"),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval_expr(r"CHOOSE a \in 1..3 \ {1, 2} : TRUE"),
+            Value::Int(3)
+        );
+
+        // `:>` (7-7) still binds looser than set ops (8-8)
+        assert_eq!(
+            eval_expr(r"(1 :> {1} \union {2})[1] = {1, 2}"),
+            Value::Bool(true)
+        );
+    }
 }
