@@ -1170,7 +1170,7 @@ fn check_with_state_vars(spec: &Spec, domains: &Env, config: &CheckerConfig) -> 
         if !config.continue_on_violation && !spec.invariants.is_empty() {
             let check_state = within_constraints || excluded_checked.insert(state.clone());
             if check_state {
-                match violated_invariants(spec, &state, &base_env, &defs) {
+                match violated_invariants(spec, &state, &base_env, &defs, true) {
                     Ok(violated) => {
                         if let Some(&first) = violated.first() {
                             stats.elapsed_secs = elapsed_secs();
@@ -1238,7 +1238,7 @@ fn check_with_state_vars(spec: &Spec, domains: &Env, config: &CheckerConfig) -> 
             && !spec.invariants.is_empty()
             && excluded_checked.insert(state.clone())
         {
-            let violated = match violated_invariants(spec, &state, &base_env, &defs) {
+            let violated = match violated_invariants(spec, &state, &base_env, &defs, false) {
                 Ok(violated) => violated,
                 Err(e) => {
                     return CheckResult::InvariantError(e, vec![state.clone()], vec![None], None);
@@ -1588,7 +1588,13 @@ fn check_with_state_vars(spec: &Spec, domains: &Env, config: &CheckerConfig) -> 
                     {
                         continue;
                     }
-                    let violated = violated_invariants(spec, &transition.state, &base_env, &defs);
+                    let violated = violated_invariants(
+                        spec,
+                        &transition.state,
+                        &base_env,
+                        &defs,
+                        !config.continue_on_violation,
+                    );
                     let with_successor = || {
                         let (mut trace, mut actions) =
                             reconstruct_trace(current_idx, &states, &parent, &parent_action);
@@ -1788,6 +1794,7 @@ fn violated_invariants(
     state: &State,
     base_env: &Env,
     defs: &Definitions,
+    stop_at_first: bool,
 ) -> Result<Vec<usize>, EvalError> {
     if spec.invariants.is_empty() {
         return Ok(Vec::new());
@@ -1801,7 +1808,12 @@ fn violated_invariants(
     for (idx, invariant) in spec.invariants.iter().enumerate() {
         match eval_with_context(invariant, &mut env, defs, &ctx)? {
             Value::Bool(true) => {}
-            Value::Bool(false) => violated.push(idx),
+            Value::Bool(false) => {
+                violated.push(idx);
+                if stop_at_first {
+                    return Ok(violated);
+                }
+            }
             other => {
                 return Err(EvalError::type_mismatch_ctx(
                     "Bool",
@@ -4241,6 +4253,37 @@ Inv == ~x
                 assert_eq!(cex.trace[0].values[0], Value::Bool(true));
             }
             other => panic!("expected initial-state InvariantViolation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn violated_invariant_short_circuits_before_later_invariant_eval_error() {
+        // When !continue_on_violation, a FALSE earlier invariant (Inv) must be reported
+        // immediately rather than masked by an eval error in a later invariant or []P
+        // safety property.
+        let src = r#"---- MODULE ShortCircuitInv ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == x = 1
+Prop == [](<<1>>[2] = 0)
+Spec == Init /\ [][Next]_x
+===="#;
+        let mut spec = crate::parser::parse(src).expect("spec parses");
+        let cfg = crate::config::parse_cfg("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n")
+            .expect("cfg parses");
+        let mut domains = Env::new();
+        let mut config = CheckerConfig::default();
+        crate::config::apply_config(&cfg, &mut spec, &mut domains, &mut config, &[], &[], false)
+            .expect("cfg applies");
+
+        match check(&spec, &domains, &config) {
+            CheckResult::InvariantViolation(cex, _) => {
+                assert_eq!(cex.violated_invariant, 0);
+                assert_eq!(cex.trace.len(), 1);
+            }
+            other => panic!("expected InvariantViolation on Inv, got {other:?}"),
         }
     }
 }
