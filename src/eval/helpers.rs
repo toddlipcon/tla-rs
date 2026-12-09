@@ -114,6 +114,13 @@ pub(crate) fn is_structural_set_expr(expr: &Expr) -> bool {
     )
 }
 
+fn is_builtin_any(name: &Arc<str>, env: &Env, defs: &Definitions) -> bool {
+    name.as_ref() == "Any"
+        && !env.contains_key(name)
+        && !defs.contains_key(name)
+        && !super::core::has_lazy_thunk(name)
+}
+
 pub(crate) fn is_symbolic_set_expr(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<bool> {
     Ok(match expr {
         Expr::Any => true,
@@ -124,7 +131,9 @@ pub(crate) fn is_symbolic_set_expr(expr: &Expr, env: &mut Env, defs: &Definition
         Expr::Cartesian(sets) => sets.iter().try_fold(false, |found, set| -> Result<bool> {
             Ok(found || is_symbolic_set_expr(set, env, defs)?)
         })?,
-        Expr::Var(_) => matches!(eval(expr, env, defs)?, Value::IntSet(_)),
+        Expr::Var(name) => {
+            is_builtin_any(name, env, defs) || matches!(eval(expr, env, defs)?, Value::IntSet(_))
+        }
         _ => false,
     })
 }
@@ -145,7 +154,9 @@ pub(crate) fn is_non_enumerable_set_expr(
 ) -> Result<bool> {
     Ok(match expr {
         Expr::SeqSet(_) => true,
-        Expr::Var(_) => matches!(eval(expr, env, defs)?, Value::IntSet(_)),
+        Expr::Var(name) => {
+            is_builtin_any(name, env, defs) || matches!(eval(expr, env, defs)?, Value::IntSet(_))
+        }
         Expr::Powerset(e) => is_non_enumerable_set_expr(e, env, defs)?,
         Expr::FunctionSet(d, c) => {
             is_non_enumerable_set_expr(d, env, defs)? || is_non_enumerable_set_expr(c, env, defs)?
@@ -213,6 +224,7 @@ pub(crate) fn in_set_symbolic(
 ) -> Result<bool> {
     match set_expr {
         Expr::Any => Ok(true),
+        Expr::Var(name) if is_builtin_any(name, env, defs) => Ok(true),
         Expr::Powerset(inner) => {
             if let Value::Set(s) = val {
                 let inner_domain = ResolvedDomain::resolve(inner, env, defs)?;

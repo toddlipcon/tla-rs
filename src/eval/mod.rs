@@ -1296,4 +1296,62 @@ TestViaTuple == ViaTuple(50)
             Value::Bool(true)
         );
     }
+
+    #[test]
+    fn eval_any_as_user_operator_and_tlc_builtin_membership() {
+        // User-defined parameterized Any(S) (as in RecursionTLC.tla)
+        let rec_src = r#"---- MODULE UserAnyOp ----
+EXTENDS Integers
+Any(S) == CHOOSE x \in S : TRUE
+RECURSIVE SetSum(_)
+SetSum(S) == IF S = {} THEN 0 ELSE LET x == Any(S) IN x + SetSum(S \ {x})
+Test == SetSum({1, 2, 3, 4})
+===="#;
+        let spec = crate::parser::parse(rec_src).expect("Any(S) should parse as identifier");
+        let defs = spec.definitions;
+        let body = defs.get("Test").expect("Test").1.clone();
+        assert_eq!(eval(&body, &mut Env::new(), &defs).unwrap(), Value::Int(10));
+
+        // User-defined 0-arg Any shadows built-in TLC Any
+        let shadow_src = r#"---- MODULE UserAnyVal ----
+EXTENDS Integers, TLC
+Any == {1, 2}
+TestIn == 1 \in Any
+TestOut == 3 \in Any
+TestLet == LET Any == 42 IN Any
+===="#;
+        let spec = crate::parser::parse(shadow_src).expect("Any == {1, 2} should parse");
+        let defs = spec.definitions;
+        assert_eq!(
+            eval(&defs.get("TestIn").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&defs.get("TestOut").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&defs.get("TestLet").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Int(42)
+        );
+
+        // Unbound TLC!Any still works as universal membership set and errors if evaluated directly
+        let builtin_src = r#"---- MODULE BuiltinAny ----
+EXTENDS Integers, Sequences, TLC
+TestIn == 42 \in Any
+TestSeq == <<1, "a">> \in Seq(Any)
+TestDirect == Any
+===="#;
+        let spec = crate::parser::parse(builtin_src).expect("builtin Any should parse");
+        let defs = spec.definitions;
+        assert_eq!(
+            eval(&defs.get("TestIn").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&defs.get("TestSeq").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(true)
+        );
+        assert!(eval(&defs.get("TestDirect").unwrap().1, &mut Env::new(), &defs).is_err());
+    }
 }

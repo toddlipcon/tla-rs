@@ -1496,6 +1496,11 @@ fn eval_partial_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<
                 }
                 return eval_partial(body, env, defs);
             }
+            if name.as_ref() == "Any" {
+                return Err(EvalError::domain_error(
+                    "Any cannot be evaluated directly, only used in membership tests",
+                ));
+            }
             Err(EvalError::undefined_var_with_env(name.clone(), env, defs))
         }
 
@@ -1774,6 +1779,11 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                     Some(definition) => function_value(Some(name), &definition, env, defs),
                     None => eval(body, env, defs),
                 };
+            }
+            if name.as_ref() == "Any" {
+                return Err(EvalError::domain_error(
+                    "Any cannot be evaluated directly, only used in membership tests",
+                ));
             }
             Err(EvalError::undefined_var_with_env(name.clone(), env, defs))
         }
