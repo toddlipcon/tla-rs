@@ -125,7 +125,7 @@ pub(super) fn lookup_and_force_thunk(name: &Arc<str>) -> Option<Result<Value>> {
 /// cloning on hot call paths while preserving exact call-by-need semantics.
 fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
     match expr {
-        Expr::Lit(_) | Expr::OldValue | Expr::Any | Expr::EmptyBag => false,
+        Expr::Lit(_) | Expr::BigInt(_) | Expr::OldValue | Expr::Any | Expr::EmptyBag => false,
         Expr::Var(name) => !env.contains_key(name) && has_lazy_thunk(name),
         Expr::Prime(name) => !env.contains_key(&crate::intern::primed_name(name)),
         Expr::Print(..)
@@ -513,6 +513,9 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
 
     match expr {
         Expr::Lit(v) => Ok(v.clone()),
+        Expr::BigInt(raw) => Err(EvalError::domain_error(format!(
+            "integer literal {raw} exceeds 64-bit signed integer range"
+        ))),
 
         Expr::Var(name) => {
             if let Some(val) = env.get(name) {

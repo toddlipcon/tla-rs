@@ -119,6 +119,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Lit(Value::Int(n)))
             }
+            Token::BigInt(raw) => {
+                self.advance();
+                Ok(Expr::BigInt(raw))
+            }
             Token::Str(s) => {
                 self.advance();
                 Ok(Expr::Lit(Value::Str(s)))

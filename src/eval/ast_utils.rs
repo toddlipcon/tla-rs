@@ -14,6 +14,7 @@ pub(crate) fn format_expr_brief(expr: &Expr) -> String {
         Expr::Lit(Value::Int(n)) => n.to_string(),
         Expr::Lit(Value::Str(s)) => crate::ast::quote_string(s),
         Expr::Lit(v) => format_value(v),
+        Expr::BigInt(raw) => raw.to_string(),
         Expr::Var(name) => name.to_string(),
         Expr::Prime(name) => format!("{name}'"),
         Expr::Eq(l, r) => format!("{} = {}", format_expr_brief(l), format_expr_brief(r)),
@@ -543,6 +544,7 @@ fn refers_through_defs(
             _ => false,
         },
         Expr::Lit(_)
+        | Expr::BigInt(_)
         | Expr::OldValue
         | Expr::Unparsed(_)
         | Expr::Any
@@ -774,6 +776,7 @@ pub(crate) fn expr_references(expr: &Expr, name: &Arc<str>) -> bool {
         Expr::Var(n) | Expr::Prime(n) => n == name,
         Expr::Unchanged(vars) => vars.iter().any(|v| v == name),
         Expr::Lit(_)
+        | Expr::BigInt(_)
         | Expr::OldValue
         | Expr::Unparsed(_)
         | Expr::Any
@@ -907,6 +910,7 @@ pub(crate) fn expr_contains(haystack: &Expr, needle: &Expr) -> bool {
     }
     match haystack {
         Expr::Lit(_)
+        | Expr::BigInt(_)
         | Expr::Var(_)
         | Expr::Prime(_)
         | Expr::OldValue

@@ -644,6 +644,11 @@ impl Parser {
             Token::Minus => {
                 self.advance();
                 let expr = self.parse_unary()?;
+                if let Expr::BigInt(ref raw) = expr
+                    && raw.trim_start_matches('0') == "9223372036854775808"
+                {
+                    return Ok(Expr::Lit(Value::Int(i64::MIN)));
+                }
                 Ok(Expr::Neg(Box::new(expr)))
             }
             Token::Domain => {
@@ -1029,6 +1034,7 @@ impl Parser {
             }
             Prime(v) => Prime(v.clone()),
             Lit(x) => Lit(x.clone()),
+            BigInt(s) => BigInt(s.clone()),
             OldValue => OldValue,
             Unparsed(unparsed) => Unparsed(unparsed.clone()),
             JavaTime => JavaTime,

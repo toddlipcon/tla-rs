@@ -6,6 +6,7 @@ use crate::span::{Span, Spanned};
 pub enum Token {
     Ident(Arc<str>),
     Int(i64),
+    BigInt(Arc<str>),
     Str(Arc<str>),
     True,
     False,
@@ -208,6 +209,7 @@ impl std::fmt::Display for Token {
         match self {
             Token::Ident(s) => write!(f, "identifier `{s}`"),
             Token::Int(n) => write!(f, "integer `{n}`"),
+            Token::BigInt(s) => write!(f, "integer `{s}`"),
             Token::Str(s) => write!(f, "string \"{s}\""),
             Token::True => write!(f, "`TRUE`"),
             Token::False => write!(f, "`FALSE`"),
@@ -847,9 +849,11 @@ impl<'a> Lexer<'a> {
                 while self.peek_char().is_some_and(|c| c == '0' || c == '1') {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 2)
-                    .map_err(|_| "invalid binary integer")?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 2) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\b{raw}")))),
+                };
             }
         }
         if self.starts_with("\\o") {
@@ -866,9 +870,11 @@ impl<'a> Lexer<'a> {
                 {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 8)
-                    .map_err(|_| "invalid octal integer")?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 8) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\o{raw}")))),
+                };
             }
         }
         if self.starts_with("\\h") || self.starts_with("\\H") {
@@ -881,9 +887,11 @@ impl<'a> Lexer<'a> {
                 while self.peek_char().is_some_and(|c| c.is_ascii_hexdigit()) {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 16)
-                    .map_err(|_| "invalid hexadecimal integer")?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 16) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\h{raw}")))),
+                };
             }
         }
         if self.consume("∃") {
@@ -1030,10 +1038,11 @@ impl<'a> Lexer<'a> {
             while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
                 self.advance();
             }
-            let n: i64 = self.input[start..self.pos]
-                .parse()
-                .map_err(|_| "invalid integer")?;
-            return Ok(Token::Int(n));
+            let raw = &self.input[start..self.pos];
+            return match raw.parse::<i64>() {
+                Ok(n) => Ok(Token::Int(n)),
+                Err(_) => Ok(Token::BigInt(Arc::from(raw))),
+            };
         }
 
         if c.is_alphabetic() || c == '_' {
@@ -1296,9 +1305,11 @@ impl<'a> Lexer<'a> {
                 while self.peek_char().is_some_and(|c| c == '0' || c == '1') {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 2)
-                    .map_err(|_| LexError::new("invalid binary integer", self.pos))?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 2) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\b{raw}")))),
+                };
             }
         }
         if self.starts_with("\\o") {
@@ -1315,9 +1326,11 @@ impl<'a> Lexer<'a> {
                 {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 8)
-                    .map_err(|_| LexError::new("invalid octal integer", self.pos))?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 8) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\o{raw}")))),
+                };
             }
         }
         if self.starts_with("\\h") || self.starts_with("\\H") {
@@ -1330,9 +1343,11 @@ impl<'a> Lexer<'a> {
                 while self.peek_char().is_some_and(|c| c.is_ascii_hexdigit()) {
                     self.advance();
                 }
-                let n = i64::from_str_radix(&self.input[start..self.pos], 16)
-                    .map_err(|_| LexError::new("invalid hexadecimal integer", self.pos))?;
-                return Ok(Token::Int(n));
+                let raw = &self.input[start..self.pos];
+                return match i64::from_str_radix(raw, 16) {
+                    Ok(n) => Ok(Token::Int(n)),
+                    Err(_) => Ok(Token::BigInt(Arc::from(format!("\\h{raw}")))),
+                };
             }
         }
         if self.consume("∃") {
@@ -1478,10 +1493,11 @@ impl<'a> Lexer<'a> {
             while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
                 self.advance();
             }
-            let n: i64 = self.input[start..self.pos]
-                .parse()
-                .map_err(|_| LexError::new("invalid integer", start))?;
-            return Ok(Token::Int(n));
+            let raw = &self.input[start..self.pos];
+            return match raw.parse::<i64>() {
+                Ok(n) => Ok(Token::Int(n)),
+                Err(_) => Ok(Token::BigInt(Arc::from(raw))),
+            };
         }
 
         if c.is_alphabetic() || c == '_' {

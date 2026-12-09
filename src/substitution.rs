@@ -105,6 +105,7 @@ fn prime_expr(expr: &Expr) -> Expr {
         Expr::Var(name) => Expr::Prime(name.clone()),
 
         Expr::Lit(_)
+        | Expr::BigInt(_)
         | Expr::Prime(_)
         | Expr::OldValue
         | Expr::Unparsed(_)
@@ -747,6 +748,7 @@ pub fn substitute_expr(expr: &Expr, subs: &[(Arc<str>, Expr)]) -> Expr {
         ),
 
         Expr::Lit(_)
+        | Expr::BigInt(_)
         | Expr::OldValue
         | Expr::Unparsed(_)
         | Expr::JavaTime

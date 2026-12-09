@@ -87,6 +87,7 @@ impl<'a> LevelAnalysis<'a> {
             | Expr::DiamondAction(_, _) => Levels::both(Level::Temporal),
             Expr::Var(name) => self.name_levels(name, locals),
             Expr::Lit(_)
+            | Expr::BigInt(_)
             | Expr::OldValue
             | Expr::Unparsed(_)
             | Expr::Any

@@ -144,6 +144,7 @@ fn is_rec_domain(m: &BTreeMap<Value, Value>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Lit(Value),
+    BigInt(Arc<str>),
     Unparsed(Arc<UnparsedDefinition>),
     Var(Arc<str>),
     Prime(Arc<str>),

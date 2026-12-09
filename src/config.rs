@@ -2540,4 +2540,63 @@ Spec == Init /\\ []([Next]_(<<v>>))
             other => panic!("expected Ok with 0 states, got {other:?}"),
         }
     }
+
+    #[test]
+    fn bigint_literals_parse_cleanly_and_error_only_when_evaluated() {
+        let dead_branch = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLE v
+Init == v = (IF FALSE THEN 280833538377887521520 ELSE -9223372036854775808)
+Next == v' = v
+Inv == v = -9223372036854775808
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(dead_branch).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Ok with 1 state, got {other:?}"),
+        }
+
+        let live_branch = "\
+---- MODULE M ----
+VARIABLE v
+Init == v = 280833538377887521520
+Next == v' = v
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec2 = crate::parser::parse(live_branch).unwrap();
+        let cfg2 = parse_cfg("SPECIFICATION Spec").unwrap();
+        let mut domains2 = Env::new();
+        let mut checker_config2 = CheckerConfig::default();
+        apply_config(
+            &cfg2,
+            &mut spec2,
+            &mut domains2,
+            &mut checker_config2,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result2 = crate::checker::check(&spec2, &domains2, &checker_config2);
+        assert!(
+            matches!(result2, crate::checker::CheckResult::InitError(_)),
+            "expected eval-time InitError for live BigInt, got {result2:?}"
+        );
+    }
 }
