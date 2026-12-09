@@ -883,7 +883,7 @@ fn check_with_state_vars(spec: &Spec, domains: &Env, config: &CheckerConfig) -> 
     }
 
     if initial.is_empty() {
-        return CheckResult::NoInitialStates;
+        return CheckResult::Ok(CheckStats::default());
     }
 
     if !config.quiet {

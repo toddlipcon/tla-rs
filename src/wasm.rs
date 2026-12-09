@@ -995,8 +995,8 @@ Init == FALSE
 Next == x' = x
 ";
         let result = run(spec, serde_json::json!({}));
-        assert!(!result.success);
-        assert_eq!(result.error_type.as_deref(), Some("NoInitialStates"));
+        assert!(result.success);
+        assert_eq!(result.states_explored, 0);
     }
 
     #[test]

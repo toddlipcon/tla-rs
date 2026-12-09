@@ -1575,8 +1575,8 @@ fn test_should_error_no_initial_states() {
     let path = Path::new("test_cases/should_error/no_initial_states.tla");
     let result = check_spec_file(path);
     assert!(
-        matches!(result, CheckResult::NoInitialStates),
-        "no_initial_states.tla should produce NoInitialStates, got: {:?}",
+        matches!(result, CheckResult::Ok(ref stats) if stats.states_explored == 0),
+        "empty Init should complete with 0 explored states (matching TLC, #424), got: {:?}",
         result
     );
 }

@@ -2509,4 +2509,35 @@ Spec == Init /\\ []([Next]_(<<v>>))
             other => panic!("expected Ok with 1 state, got {other:?}"),
         }
     }
+
+    #[test]
+    fn empty_init_returns_ok_with_zero_states() {
+        let module = "\
+---- MODULE M ----
+VARIABLE v
+Init == v \\in {}
+Next == v' = v
+Inv == v = 0
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 0),
+            other => panic!("expected Ok with 0 states, got {other:?}"),
+        }
+    }
 }
