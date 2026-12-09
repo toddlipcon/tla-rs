@@ -2328,4 +2328,34 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("expected Init /\\"));
     }
+
+    #[test]
+    fn specification_with_parenthesized_box_action_and_unchanged() {
+        let module = "\
+---- MODULE M ----
+VARIABLE v
+Init == v = 0
+Next == (v < 2 /\\ v' = v + 1) \\/ UNCHANGED (<<v>>)
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 3),
+            other => panic!("expected Ok with 3 states, got {other:?}"),
+        }
+    }
 }

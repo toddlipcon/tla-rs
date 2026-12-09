@@ -591,7 +591,7 @@ impl Parser {
         }
     }
 
-    fn parse_unary(&mut self) -> Result<Expr> {
+    pub(super) fn parse_unary(&mut self) -> Result<Expr> {
         if let Some((name, arity)) = crate::lexer::builtin_operator(self.peek())
             && self.overrides_here(name)
         {
@@ -912,13 +912,8 @@ impl Parser {
             }
             Token::Always => {
                 self.advance();
-                if *self.peek() == Token::LBracket {
-                    self.advance();
-                    let action = self.parse_expr()?;
-                    self.expect(Token::RBracket)?;
-                    self.expect(Token::Underscore)?;
-                    let subscript = self.parse_subscript()?;
-                    return Ok(Expr::BoxAction(Box::new(action), Box::new(subscript)));
+                if let Some(box_action) = self.try_parse_always_box_action()? {
+                    return Ok(box_action);
                 }
                 let inner = self.parse_unary()?;
                 Ok(Expr::Always(Box::new(inner)))
@@ -930,6 +925,59 @@ impl Parser {
             }
             _ => self.parse_postfix(),
         }
+    }
+
+    /// Parse `[A]_v` after `[]`, allowing enclosing parentheses such as `[]([Next]_(<<v>>))`.
+    /// Backtracks cleanly when `[` opens a record/function expression instead of a box action,
+    /// or when the parenthesized expression continues past `[A]_v` (e.g., `[]([A]_v /\ P)`).
+    fn try_parse_always_box_action(&mut self) -> Result<Option<Expr>> {
+        let save_pos = self.pos;
+        let save_paren_depth = self.paren_depth;
+        let save_warnings_len = self.warnings.len();
+
+        let mut parens = 0u32;
+        while *self.peek() == Token::LParen {
+            self.advance();
+            self.paren_depth += 1;
+            parens += 1;
+        }
+
+        if *self.peek() != Token::LBracket {
+            self.pos = save_pos;
+            self.paren_depth = save_paren_depth;
+            self.warnings.truncate(save_warnings_len);
+            return Ok(None);
+        }
+
+        self.advance();
+        if let Ok(action) = self.parse_expr()
+            && *self.peek() == Token::RBracket
+        {
+            self.advance();
+            if *self.peek() == Token::Underscore {
+                self.advance();
+                let subscript = self.parse_subscript()?;
+                let mut closed = 0u32;
+                while closed < parens && *self.peek() == Token::RParen {
+                    self.advance();
+                    closed += 1;
+                }
+                if closed == parens {
+                    self.paren_depth -= parens;
+                    return Ok(Some(Expr::BoxAction(
+                        Box::new(action),
+                        Box::new(subscript),
+                    )));
+                }
+            } else if parens == 0 {
+                self.expect(Token::Underscore)?;
+            }
+        }
+
+        self.pos = save_pos;
+        self.paren_depth = save_paren_depth;
+        self.warnings.truncate(save_warnings_len);
+        Ok(None)
     }
 
     /// Distribute a prime over an expression: `(x >= 0)'` becomes `x' >= 0`.

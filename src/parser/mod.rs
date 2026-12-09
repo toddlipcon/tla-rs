@@ -216,6 +216,53 @@ mod tests {
     }
 
     #[test]
+    fn parse_unchanged_parenthesized_and_nested() {
+        let paren_tuple = parse_expr("UNCHANGED (<<x>>)").unwrap();
+        assert!(
+            matches!(&paren_tuple, Expr::Unchanged(vars) if vars.len() == 1 && vars[0].as_ref() == "x"),
+            "{paren_tuple:?}"
+        );
+        let double_paren = parse_expr("UNCHANGED ((<<x, y>>))").unwrap();
+        assert!(
+            matches!(&double_paren, Expr::Unchanged(vars) if vars.len() == 2),
+            "{double_paren:?}"
+        );
+        let nested_tuple = parse_expr("UNCHANGED <<x, <<y, z>>>>").unwrap();
+        assert!(
+            matches!(&nested_tuple, Expr::Unchanged(vars) if vars.len() == 3),
+            "{nested_tuple:?}"
+        );
+        let paren_expr = parse_expr("UNCHANGED (x + y)").unwrap();
+        assert!(matches!(&paren_expr, Expr::Eq(_, _)), "{paren_expr:?}");
+        let primed_err = parse_expr("UNCHANGED (x')").unwrap_err();
+        assert!(
+            primed_err.message.contains("cannot be primed"),
+            "{primed_err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_parenthesized_always_box_action() {
+        let expr = parse_expr("[]([Next]_(<<v>>))").unwrap();
+        assert!(
+            matches!(
+                &expr,
+                Expr::BoxAction(action, subscript)
+                    if matches!(action.as_ref(), Expr::Var(n) if n.as_ref() == "Next")
+                        && matches!(subscript.as_ref(), Expr::TupleLit(items) if items.len() == 1)
+            ),
+            "{expr:?}"
+        );
+        let double = parse_expr("[](([Next]_(<<v>>)))").unwrap();
+        assert!(matches!(&double, Expr::BoxAction(..)), "{double:?}");
+        let rec_under_always = parse_expr("[]([a |-> x].a = 1)").unwrap();
+        assert!(
+            matches!(&rec_under_always, Expr::Always(_)),
+            "{rec_under_always:?}"
+        );
+    }
+
+    #[test]
     fn parse_if_then_else() {
         let expr = parse_expr("IF x > 0 THEN x ELSE 0").unwrap();
         assert!(matches!(expr, Expr::If(_, _, _)));
