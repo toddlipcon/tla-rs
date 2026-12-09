@@ -2599,4 +2599,35 @@ Spec == Init /\\ []([Next]_(<<v>>))
             "expected eval-time InitError for live BigInt, got {result2:?}"
         );
     }
+
+    #[test]
+    fn enabled_nested_box_action_with_constant_subscript_does_not_fail_primed() {
+        let module = "\
+---- MODULE M ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == ENABLED (ENABLED (<<([FALSE]_(LET unused == ENABLED FALSE IN 1))>>_FALSE))
+Spec == Init /\\ []([Next]_(<<x>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        assert!(
+            matches!(result, crate::checker::CheckResult::InvariantViolation(..)),
+            "expected Inv=FALSE violation (matching TLC), got {result:?}"
+        );
+    }
 }

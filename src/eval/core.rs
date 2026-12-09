@@ -455,14 +455,18 @@ fn in_next_state(
     env: &mut Env,
     evaluate: impl FnOnce(&mut Env) -> Result<Value>,
 ) -> Result<Value> {
-    let vars = super::global_state::state_vars_in_scope().unwrap_or_else(|| {
-        env.keys()
+    let known_vars = super::global_state::state_vars_in_scope();
+    let vars = match &known_vars {
+        Some(vars) => vars.clone(),
+        None => env
+            .keys()
             .filter_map(|key| key.strip_suffix('\'').map(crate::intern::intern))
             .filter(|base| env.contains_key(base))
-            .collect()
-    });
+            .collect(),
+    };
     let primed: Vec<Arc<str>> = vars.iter().map(|v| crate::intern::primed_name(v)).collect();
-    if !primed.iter().any(|p| env.contains_key(p)) {
+    let any_primed = primed.iter().any(|p| env.contains_key(p));
+    if !any_primed && known_vars.is_none() {
         return Err(EvalError::domain_error(format!(
             "cannot evaluate `{name}'`: no next-state values are in scope"
         )));
@@ -496,7 +500,11 @@ fn in_next_state(
         }
     }
     result.map_err(|error| {
-        if unassigned.is_empty() {
+        if !any_primed {
+            EvalError::domain_error(format!(
+                "cannot evaluate `{name}'`: no next-state values are in scope ({error})"
+            ))
+        } else if unassigned.is_empty() {
             error
         } else {
             EvalError::domain_error(format!(
