@@ -209,6 +209,26 @@ pub fn is_action_enabled(
     check_enabled(action, &mut base_env, vars, &primed_vars, 0, defs)
 }
 
+/// `ENABLED A` evaluated directly against the currently bound variables in
+/// `scope` (stripping primed names, which `ENABLED` existentially quantifies),
+/// without requiring every state variable to be bound yet (e.g., inside `Init`).
+pub(crate) fn is_action_enabled_in_scope(
+    action: &Expr,
+    vars: &[Arc<str>],
+    scope: &Env,
+    defs: &Definitions,
+) -> Result<bool> {
+    let primed_vars = make_primed_names(vars);
+    let mut base_env = scope.clone();
+    for primed in &primed_vars {
+        base_env.remove(primed);
+    }
+    if super::walk::walk_enabled() {
+        return super::walk::walk_action_enabled(action, &mut base_env, vars, &primed_vars, defs);
+    }
+    check_enabled(action, &mut base_env, vars, &primed_vars, 0, defs)
+}
+
 fn check_enabled(
     action: &Expr,
     env: &mut Env,

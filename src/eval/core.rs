@@ -3301,26 +3301,31 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         )),
 
         Expr::EnabledOp(action) => {
+            if !matches!(action.as_ref(), Expr::DiamondAction(..))
+                && !super::ast_utils::contains_prime_ref(action, defs)
+            {
+                return eval_bool(action, env, defs).map(Value::Bool);
+            }
             let Some(vars) = super::global_state::state_vars_in_scope() else {
                 return Err(EvalError::domain_error(
                     "ENABLED can be evaluated only in an invariant, a PROPERTY, or a liveness \
                      check, not while generating states",
                 ));
             };
-            let mut values = Vec::with_capacity(vars.len());
-            for var in &vars {
-                values.push(
-                    env.get(var)
-                        .cloned()
-                        .ok_or_else(|| EvalError::undefined_var_with_env(var.clone(), env, defs))?,
-                );
-            }
-            let current = crate::ast::State { values };
             let enabled = match action.as_ref() {
-                Expr::DiamondAction(action, subscript) => super::state::is_angle_action_enabled(
-                    action, subscript, &current, &vars, env, defs,
-                )?,
-                _ => super::state::is_action_enabled(action, &current, &vars, env, defs)?,
+                Expr::DiamondAction(action, subscript) => {
+                    let mut values = Vec::with_capacity(vars.len());
+                    for var in &vars {
+                        values.push(env.get(var).cloned().ok_or_else(|| {
+                            EvalError::undefined_var_with_env(var.clone(), env, defs)
+                        })?);
+                    }
+                    let current = crate::ast::State { values };
+                    super::state::is_angle_action_enabled(
+                        action, subscript, &current, &vars, env, defs,
+                    )?
+                }
+                _ => super::state::is_action_enabled_in_scope(action, &vars, env, defs)?,
             };
             Ok(Value::Bool(enabled))
         }
