@@ -1,6 +1,23 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+static EXTRA_MODULE_PATHS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// Configure process-wide additional directories to search when resolving
+/// `EXTENDS` and `INSTANCE` modules (e.g. from `--module-path`).
+pub fn set_module_search_paths(paths: Vec<PathBuf>) {
+    if let Ok(mut guard) = EXTRA_MODULE_PATHS.write() {
+        *guard = paths;
+    }
+}
+
+/// Append one directory to the process-wide module search paths.
+pub fn add_module_search_path(path: PathBuf) {
+    if let Ok(mut guard) = EXTRA_MODULE_PATHS.write() {
+        guard.push(path);
+    }
+}
 
 use crate::ast::{DefinitionMap, Expr, InstanceDecl, Spec, UnparsedDefinition, instance_key};
 use crate::eval::{Definitions, ParameterizedInstance, ParameterizedInstances};
@@ -113,6 +130,37 @@ impl ModuleRegistry {
 
         for search_path in &self.search_paths {
             let candidate = search_path.join(&filename);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+
+        if let Ok(extra_paths) = EXTRA_MODULE_PATHS.read() {
+            for search_path in extra_paths.iter() {
+                let candidate = search_path.join(&filename);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        if let Some(tla_library) = std::env::var_os("TLA_LIBRARY") {
+            for search_path in std::env::split_paths(&tla_library) {
+                if search_path.as_os_str().is_empty() {
+                    continue;
+                }
+                let candidate = search_path.join(&filename);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(exe_path) = std::env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+        {
+            let candidate = exe_dir.join(&filename);
             if candidate.exists() {
                 return Ok(candidate);
             }

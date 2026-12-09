@@ -461,6 +461,7 @@ fn main() -> ExitCode {
     let mut list_invariants = false;
     let mut sweep: Option<(Arc<str>, Vec<Value>)> = None;
     let mut config_path: Option<PathBuf> = None;
+    let mut module_paths: Vec<PathBuf> = Vec::new();
     let mut cli_allow_deadlock = false;
     let mut tlc_compat = false;
     #[cfg(not(target_arch = "wasm32"))]
@@ -674,6 +675,18 @@ fn main() -> ExitCode {
                 }
                 config_path = Some(PathBuf::from(&args[i]));
             }
+            "--module-path" => {
+                i += 1;
+                if missing_value(&args, i) {
+                    eprintln!("--module-path requires a directory path");
+                    return ExitCode::FAILURE;
+                }
+                for dir in std::env::split_paths(&args[i]) {
+                    if !dir.as_os_str().is_empty() {
+                        module_paths.push(dir);
+                    }
+                }
+            }
             "--validate" => {
                 validate_only = true;
             }
@@ -863,6 +876,9 @@ fn main() -> ExitCode {
                 );
                 println!("  --list-invariants          Show detected invariants and exit");
                 println!("  --config PATH              Load TLC-style cfg file (auto: Spec.cfg)");
+                println!(
+                    "  --module-path DIR          Add directory to search for EXTENDS/INSTANCE modules (also TLA_LIBRARY)"
+                );
                 println!("  --scenario TEXT            Explore a specific scenario (or @file)");
                 println!(
                     "  --present FILE             Run a demo manifest, .json or .toml (TUI; --validate for a report)"
@@ -924,6 +940,8 @@ fn main() -> ExitCode {
     tla_checker::eval::set_use_inference_engine(config.use_inference_engine);
     tla_checker::eval::set_allow_unassigned_stutter(config.allow_unassigned_stutter);
     tla_checker::eval::set_symbolic_integers(config.symbolic_integers);
+    #[cfg(not(target_arch = "wasm32"))]
+    tla_checker::modules::set_module_search_paths(module_paths);
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(manifest_path) = present_path {
