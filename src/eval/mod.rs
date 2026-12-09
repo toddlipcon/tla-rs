@@ -430,13 +430,13 @@ mod tests {
             (div(lit_int(-7), lit_int(2)), -4),
             (modulo(lit_int(-7), lit_int(2)), 1),
             (div(lit_int(7), lit_int(-2)), -4),
-            (modulo(lit_int(7), lit_int(-2)), -1),
             (div(lit_int(7), lit_int(2)), 3),
             (modulo(lit_int(7), lit_int(2)), 1),
         ];
         for (expr, expected) in cases {
             assert_eq!(eval(&expr, &mut env, &d).unwrap(), Value::Int(expected));
         }
+        assert!(eval(&modulo(lit_int(7), lit_int(-2)), &mut env, &d).is_err());
     }
 
     #[test]
@@ -595,6 +595,27 @@ mod tests {
             )
             .unwrap(),
             Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn eval_mod_requires_positive_divisor_while_div_allows_negative() {
+        let d = defs();
+        let mut env = Env::new();
+        assert!(eval(&modulo(lit_int(5), lit_int(-2)), &mut env, &d).is_err());
+        assert!(eval(&modulo(lit_int(-1), lit_int(-1)), &mut env, &d).is_err());
+        assert!(eval(&modulo(lit_int(5), lit_int(0)), &mut env, &d).is_err());
+        assert_eq!(
+            eval(&modulo(lit_int(-5), lit_int(2)), &mut env, &d).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            eval(&div(lit_int(5), lit_int(-2)), &mut env, &d).unwrap(),
+            Value::Int(-3)
+        );
+        assert_eq!(
+            eval(&div(lit_int(-5), lit_int(-2)), &mut env, &d).unwrap(),
+            Value::Int(2)
         );
     }
 

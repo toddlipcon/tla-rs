@@ -670,6 +670,11 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
             if rv == 0 {
                 return Err(EvalError::division_by_zero());
             }
+            if rv < 0 {
+                return Err(EvalError::domain_error(format!(
+                    "second argument of % must be positive, got {rv}"
+                )));
+            }
             Ok(Value::Int(floor_mod(lv, rv)))
         }
 
