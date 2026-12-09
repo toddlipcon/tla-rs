@@ -476,38 +476,38 @@ impl Parser {
     }
 
     pub(super) fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
+        let mut left = self.parse_modulo()?;
         let mut in_product = false;
         loop {
             match self.peek() {
                 Token::Plus => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::Add(Box::new(left), Box::new(right));
                 }
                 Token::Minus => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::Sub(Box::new(left), Box::new(right));
                 }
                 Token::Union => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::Union(Box::new(left), Box::new(right));
                 }
                 Token::Intersect => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::Intersect(Box::new(left), Box::new(right));
                 }
                 Token::SetMinus => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::SetMinus(Box::new(left), Box::new(right));
                 }
                 Token::Times => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = match left {
                         Expr::Cartesian(mut sets) if in_product => {
                             sets.push(right);
@@ -520,7 +520,7 @@ impl Parser {
                 }
                 Token::Concat => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = if self.user_infix_ops.contains("o") {
                         Expr::CustomOp(Arc::from("o"), Box::new(left), Box::new(right))
                     } else {
@@ -530,12 +530,12 @@ impl Parser {
                 Token::CustomOp(op_name) => {
                     let op_name = op_name.clone();
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = Expr::CustomOp(op_name, Box::new(left), Box::new(right));
                 }
                 Token::BagAdd => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = if self.user_infix_ops.contains("oplus") {
                         Expr::CustomOp(Arc::from("oplus"), Box::new(left), Box::new(right))
                     } else {
@@ -544,7 +544,7 @@ impl Parser {
                 }
                 Token::BagSub => {
                     self.advance();
-                    let right = self.parse_multiplicative()?;
+                    let right = self.parse_modulo()?;
                     left = if self.user_infix_ops.contains("ominus") {
                         Expr::CustomOp(Arc::from("ominus"), Box::new(left), Box::new(right))
                     } else {
@@ -554,6 +554,18 @@ impl Parser {
                 _ => break,
             }
             in_product = false;
+        }
+        Ok(left)
+    }
+
+    /// `%` has TLA+ precedence 10–11 (Specifying Systems, Table 6), strictly lower
+    /// than `*` and `\div` (13–13), so `a % b * c` parses as `a % (b * c)`.
+    fn parse_modulo(&mut self) -> Result<Expr> {
+        let mut left = self.parse_multiplicative()?;
+        while *self.peek() == Token::Mod {
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Mod(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -585,11 +597,6 @@ impl Parser {
                     self.advance();
                     let right = self.parse_exponential()?;
                     left = Expr::Div(Box::new(left), Box::new(right));
-                }
-                Token::Mod => {
-                    self.advance();
-                    let right = self.parse_exponential()?;
-                    left = Expr::Mod(Box::new(left), Box::new(right));
                 }
                 Token::Ampersand => {
                     self.advance();

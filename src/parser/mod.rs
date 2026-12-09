@@ -712,6 +712,43 @@ THEN x' = 1 ELSE x' = 2";
         assert!(matches!(nested, Expr::Let(..)), "{nested:?}");
     }
 
+    #[test]
+    fn mod_binds_looser_than_mul_and_div() {
+        use crate::ast::Value;
+        let mul_right = parse_expr("5 % 2 * 2").unwrap();
+        assert!(
+            matches!(
+                mul_right,
+                Expr::Mod(ref l, ref r)
+                    if matches!(l.as_ref(), Expr::Lit(Value::Int(5)))
+                        && matches!(r.as_ref(), Expr::Mul(..))
+            ),
+            "5 % 2 * 2 must parse as 5 % (2 * 2), got {mul_right:?}"
+        );
+
+        let mul_left = parse_expr("5 * 2 % 3").unwrap();
+        assert!(
+            matches!(
+                mul_left,
+                Expr::Mod(ref l, ref r)
+                    if matches!(l.as_ref(), Expr::Mul(..))
+                        && matches!(r.as_ref(), Expr::Lit(Value::Int(3)))
+            ),
+            "5 * 2 % 3 must parse as (5 * 2) % 3, got {mul_left:?}"
+        );
+
+        let div_right = parse_expr("10 % 6 \\div 2").unwrap();
+        assert!(
+            matches!(
+                div_right,
+                Expr::Mod(ref l, ref r)
+                    if matches!(l.as_ref(), Expr::Lit(Value::Int(10)))
+                        && matches!(r.as_ref(), Expr::Div(..))
+            ),
+            "10 % 6 \\div 2 must parse as 10 % (6 \\div 2), got {div_right:?}"
+        );
+    }
+
     fn conjuncts(e: &Expr) -> usize {
         match e {
             Expr::And(l, r) => conjuncts(l) + conjuncts(r),
