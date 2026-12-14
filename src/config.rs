@@ -2428,4 +2428,47 @@ Spec == Init /\\ []([Next]_(<<v>>))
             other => panic!("expected Ok with 1 state, got {other:?}"),
         }
     }
+
+    #[test]
+    fn lazy_let_and_call_by_name_operator_arguments() {
+        let module = "\
+---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE v
+IgnoreArg(x) == 42
+ChooseBranch(cond, a, b) == IF cond THEN a ELSE b
+RECURSIVE RecIgnore(_, _)
+RecIgnore(n, bad) == IF n = 0 THEN 1 ELSE RecIgnore(n - 1, bad)
+Init ==
+  /\\ v = (LET unused == Cardinality(Nat)
+               divzero == 1 \\div 0
+               a == 1 + 1
+               b == a + 1
+               a2 == (LET a == 100 IN b)
+           IN IF FALSE THEN divzero
+              ELSE IgnoreArg(Head(<<>>)) + ChooseBranch(TRUE, a2, 1 \\div 0) + RecIgnore(2, Head(<<>>)))
+Next == v' = v
+Inv == v = 46
+Spec == Init /\\ []([Next]_(<<v>>))
+====";
+        let mut spec = crate::parser::parse(module).unwrap();
+        let cfg = parse_cfg("SPECIFICATION Spec\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = CheckerConfig::default();
+        apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let result = crate::checker::check(&spec, &domains, &checker_config);
+        match result {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Ok with 1 state, got {other:?}"),
+        }
+    }
 }

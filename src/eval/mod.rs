@@ -983,4 +983,148 @@ mod tests {
             "outside eval_with_context ENABLED has no state to read"
         );
     }
+
+    #[test]
+    fn eval_operator_param_with_binder_arg_inside_function_literal() {
+        let eval_test = |src: &str| {
+            let full = format!(
+                "---- MODULE BinderArgTest ----\nEXTENDS Integers\n\
+                 Op(p) == [a \\in {{1}} |-> p][1]\n\
+                 OpWhole(p) == [a \\in {{1}} |-> p]\n\
+                 OpNested(p) == [a \\in {{1}} |-> [b \\in {{1}} |-> p][1]][1]\n\
+                 Test == {src}\n===="
+            );
+            let spec = crate::parser::parse(&full).expect("parse should succeed");
+            let defs = spec.definitions;
+            let body = defs.get("Test").expect("Test def").1.clone();
+            let mut env = Env::new();
+            eval(&body, &mut env, &defs)
+        };
+
+        assert_eq!(eval_test("Op(LET b == TRUE IN b)").unwrap(), Value::Bool(true));
+        assert_eq!(
+            eval_test(r"Op(\E b \in {TRUE} : b)").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_test(r"Op([b \in {1} |-> TRUE])[1]").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_test(r"Op({b : b \in {1}}) = {1}").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_test(r"Op({b \in {1, 2} : b = 1}) = {1}").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_test(r"Op(CHOOSE b \in {TRUE} : b)").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_test(r"OpWhole(LET b == 42 IN b)[1]").unwrap(),
+            Value::Int(42)
+        );
+        assert_eq!(
+            eval_test(r"OpNested(LET b == 7 IN b)").unwrap(),
+            Value::Int(7)
+        );
+    }
+
+    #[test]
+    fn eval_nested_higher_order_let_with_deferred_arg_terminates() {
+        // Calling Op(IF Op(var0) ...) must bind `p` call-by-need rather than
+        // misclassifying the LET-operator call inside the argument as a prime
+        // reference and substituting into the parameterized LET body.
+        let src = r#"---- MODULE NestedHOLet ----
+EXTENDS Integers
+VARIABLE var0
+Op(p) ==
+  LET Ap(G(_), v) ==
+    LET Pair(u, w) == <<u, w>>
+    IN Pair(G(v), p)[1]
+  IN LET Id(d) == d IN Ap(Id, FALSE)
+OpRec(p) ==
+  LET Ap(G(_), v) ==
+    LET Pair(u, w) == <<u, w>>
+    IN Pair(G(v), [a |-> p, b |-> [t \in {TRUE, FALSE} |-> 1]])[1]
+  IN LET Id(d) == d IN Ap(Id, FALSE)
+Init == var0 = ""
+Next == var0' = (IF Op(IF Op(var0) THEN "" ELSE var0) THEN "" ELSE var0)
+Inv == var0 = "" /\ ~OpRec(IF OpRec(var0) THEN "" ELSE var0)
+===="#;
+        let mut spec = crate::parser::parse(src).expect("parse should succeed");
+        let cfg = crate::config::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = crate::checker::CheckerConfig::default();
+        crate::config::apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        match crate::checker::check(&spec, &domains, &checker_config) {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 1),
+            other => panic!("expected Ok with 1 state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_primed_local_wrapper_of_named_instance_operator() {
+        // Priming a local wrapper `MyOp(x)'` that delegates to `H!Op(p)` parses to
+        // `LET p == x' IN LET $primed == H!Op(p) IN $primed'`. `p` must be bound
+        // in the outer next-state environment (where `x'` is defined) rather than
+        // substituted inside `$primed`, which strips `x'` from `env`.
+        let dir = std::env::temp_dir().join(format!(
+            "tla_rs_primed_instance_wrapper_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let helper = "---- MODULE Helper ----\nEXTENDS Integers\nOp(p) == p + 1\nEnOp(p) == ENABLED (p = 2)\n====";
+        std::fs::write(dir.join("Helper.tla"), helper).expect("write helper");
+
+        let main = r#"---- MODULE Main ----
+EXTENDS Integers
+H == INSTANCE Helper
+MyOp(p) == H!Op(p)
+MyEn(p) == H!EnOp(p)
+VARIABLE x
+Init == x = 0
+Next == x' = 1 /\ MyOp(x)' = 2 /\ MyEn(x + 1)' = TRUE
+Inv == (LET act == (x' = 1) IN ENABLED act)
+===="#;
+        let spec_path = dir.join("Main.tla");
+        std::fs::write(&spec_path, main).expect("write main");
+
+        let mut spec = crate::parser::parse(main).expect("parse should succeed");
+        let cfg = crate::config::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv").unwrap();
+        let mut domains = Env::new();
+        let mut checker_config = crate::checker::CheckerConfig {
+            spec_path: Some(spec_path),
+            ..Default::default()
+        };
+        crate::config::apply_config(
+            &cfg,
+            &mut spec,
+            &mut domains,
+            &mut checker_config,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let res = crate::checker::check(&spec, &domains, &checker_config);
+        let _ = std::fs::remove_dir_all(&dir);
+        match res {
+            crate::checker::CheckResult::Ok(stats) => assert_eq!(stats.states_explored, 2),
+            other => panic!("expected Ok with 2 states, got {other:?}"),
+        }
+    }
 }

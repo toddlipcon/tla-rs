@@ -201,6 +201,7 @@ struct Walk {
     lets: LetScope,
     unknown_calls_match: bool,
     skips_enabled: bool,
+    skips_primed_wrapper: bool,
 }
 
 /// Whether `expr` refers to a primed variable that `ENABLED` does not bind, for a
@@ -219,6 +220,7 @@ pub(crate) fn contains_free_prime_ref(expr: &Expr, defs: &Definitions) -> bool {
             lets: LetScope::Resolved,
             unknown_calls_match: false,
             skips_enabled: true,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -236,7 +238,9 @@ pub(crate) fn is_operator_reference(
         Expr::Lambda(_, _) => true,
         Expr::QualifiedCall(_, _, args) => args.is_empty(),
         Expr::Var(name) => {
-            !env.contains_key(name) && defs.get(name).is_some_and(|(params, _)| !params.is_empty())
+            !env.contains_key(name)
+                && !super::core::has_lazy_thunk(name)
+                && defs.get(name).is_some_and(|(params, _)| !params.is_empty())
         }
         _ => false,
     }
@@ -257,6 +261,7 @@ pub(crate) fn contains_enabled(expr: &Expr) -> bool {
             lets: LetScope::Opaque,
             unknown_calls_match: false,
             skips_enabled: false,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -273,6 +278,7 @@ pub(crate) fn contains_prime_ref(expr: &Expr, defs: &Definitions) -> bool {
             lets: LetScope::Opaque,
             unknown_calls_match: true,
             skips_enabled: false,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -337,6 +343,7 @@ fn primes_any(
         lets: LetScope::Opaque,
         unknown_calls_match: false,
         skips_enabled: false,
+        skips_primed_wrapper: false,
     };
     let is_param = |name: &Arc<str>| params.contains(name);
     let mentions = |e: &Expr| {
@@ -397,6 +404,7 @@ pub(crate) fn references_state(expr: &Expr, vars: &[Arc<str>], defs: &Definition
             lets: LetScope::Resolved,
             unknown_calls_match: true,
             skips_enabled: false,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -420,6 +428,7 @@ pub(crate) fn uses_run_dependent_builtin(expr: &Expr, defs: &Definitions) -> boo
             lets: LetScope::Resolved,
             unknown_calls_match: false,
             skips_enabled: false,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -440,6 +449,36 @@ pub(crate) fn refers_through_definitions(
             lets: LetScope::Resolved,
             unknown_calls_match: false,
             skips_enabled: false,
+            skips_primed_wrapper: false,
+        },
+    )
+}
+
+/// Whether `expr` references a primed variable or `UNCHANGED`, resolving local
+/// `LET` operators and known definitions without treating unknown / higher-order
+/// calls as prime references.
+pub(crate) fn has_definite_prime_ref(expr: &Expr, defs: &Definitions) -> bool {
+    refers_through_definitions(expr, defs, &|e| {
+        matches!(e, Expr::Prime(_) | Expr::Unchanged(_))
+    })
+}
+
+/// Whether `expr` can reach an `ENABLED` operator outside any `$primed`
+/// next-state wrapper (directly or through known definitions and resolved
+/// instances).
+pub(crate) fn reaches_enabled_outside_primed(expr: &Expr, defs: &Definitions) -> bool {
+    let mut visited = BTreeSet::new();
+    let is_enabled = |e: &Expr| matches!(e, Expr::EnabledOp(_));
+    refers_through_defs(
+        expr,
+        defs,
+        &mut visited,
+        &is_enabled,
+        Walk {
+            lets: LetScope::Resolved,
+            unknown_calls_match: false,
+            skips_enabled: false,
+            skips_primed_wrapper: true,
         },
     )
 }
@@ -469,6 +508,7 @@ pub(crate) fn reaches_temporal(expr: &Expr, defs: &Definitions) -> bool {
             lets: LetScope::Resolved,
             unknown_calls_match: true,
             skips_enabled: false,
+            skips_primed_wrapper: false,
         },
     )
 }
@@ -489,6 +529,7 @@ fn refers_through_defs(
     }
     match expr {
         Expr::Prime(_) | Expr::Unchanged(_) => false,
+        Expr::Let(name, _, _) if scope.skips_primed_wrapper && name.as_ref() == "$primed" => false,
         Expr::EnabledOp(_) if scope.skips_enabled => false,
         Expr::Var(name) => match defs.get(name) {
             Some((params, body)) if params.is_empty() => {
@@ -730,16 +771,15 @@ pub(crate) fn collect_conjuncts(expr: &Expr) -> Vec<&Expr> {
 
 pub(crate) fn expr_references(expr: &Expr, name: &Arc<str>) -> bool {
     match expr {
-        Expr::Var(n) => n == name,
+        Expr::Var(n) | Expr::Prime(n) => n == name,
+        Expr::Unchanged(vars) => vars.iter().any(|v| v == name),
         Expr::Lit(_)
-        | Expr::Prime(_)
         | Expr::OldValue
         | Expr::Unparsed(_)
         | Expr::Any
         | Expr::EmptyBag
         | Expr::JavaTime
-        | Expr::SystemTime
-        | Expr::Unchanged(_) => false,
+        | Expr::SystemTime => false,
         Expr::Not(e)
         | Expr::Neg(e)
         | Expr::Cardinality(e)
@@ -820,9 +860,11 @@ pub(crate) fn expr_references(expr: &Expr, name: &Arc<str>) -> bool {
         | Expr::Choose(v, d, b)
         | Expr::FnDef(v, d, b)
         | Expr::SetFilter(v, d, b)
-        | Expr::SetMap(v, d, b)
-        | Expr::CustomOp(v, d, b) => {
+        | Expr::SetMap(v, d, b) => {
             expr_references(d, name) || (v != name && expr_references(b, name))
+        }
+        Expr::CustomOp(op, l, r) => {
+            op == name || expr_references(l, name) || expr_references(r, name)
         }
         Expr::ChooseUnbounded(v, b) => v != name && expr_references(b, name),
         Expr::SetEnum(elems) | Expr::TupleLit(elems) | Expr::Cartesian(elems) => {
@@ -838,8 +880,12 @@ pub(crate) fn expr_references(expr: &Expr, name: &Arc<str>) -> bool {
                     path.iter().any(|p| expr_references(p, name)) || expr_references(val, name)
                 })
         }
-        Expr::FnCall(_, args) => args.iter().any(|a| expr_references(a, name)),
-        Expr::QualifiedCall(_, _, args) => args.iter().any(|a| expr_references(a, name)),
+        Expr::FnCall(fn_name, args) => {
+            fn_name == name || args.iter().any(|a| expr_references(a, name))
+        }
+        Expr::QualifiedCall(inst, _, args) => {
+            expr_references(inst, name) || args.iter().any(|a| expr_references(a, name))
+        }
         Expr::Lambda(params, body) => !params.contains(name) && expr_references(body, name),
         Expr::Let(v, binding, body) => {
             expr_references(binding, name) || (v != name && expr_references(body, name))

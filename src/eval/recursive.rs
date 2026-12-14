@@ -301,6 +301,7 @@ fn eval_with_memo_inner(
         Expr::FnApp(f, arg) => {
             if let Expr::Var(name) = f.as_ref()
                 && !env.contains_key(name)
+                && !super::core::has_lazy_thunk(name)
                 && let Some(definition) = function_definition(name, defs)
                 && function.is(name, definition.body)
             {
@@ -386,6 +387,9 @@ fn eval_with_memo_inner(
         Expr::Var(name) => {
             if let Some(val) = env.get(name) {
                 return Ok(val.clone());
+            }
+            if let Some(res) = super::core::lookup_and_force_thunk(name) {
+                return res;
             }
             match defs.get(name) {
                 Some((params, body))

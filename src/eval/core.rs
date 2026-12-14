@@ -21,8 +21,324 @@ use super::recursive::{
 use crate::ast::{Env, Expr, Value};
 use crate::checker::format_value;
 use crate::substitution::substitute_expr;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
+
+enum ThunkState {
+    Deferred {
+        expr: Expr,
+        env: Env,
+        defs: Definitions,
+        parent: ThunkScope,
+    },
+    Evaluated(Result<Value>),
+}
+
+struct ThunkNode {
+    name: Arc<str>,
+    state: RefCell<ThunkState>,
+}
+
+struct ThunkList {
+    node: Rc<ThunkNode>,
+    next: ThunkScope,
+}
+
+type ThunkScope = Option<Rc<ThunkList>>;
+
+thread_local! {
+    static THUNK_SCOPE: RefCell<ThunkScope> = const { RefCell::new(None) };
+}
+
+struct ThunkScopeGuard {
+    prev: ThunkScope,
+}
+
+impl ThunkScopeGuard {
+    fn enter(scope: ThunkScope) -> Self {
+        let prev = THUNK_SCOPE.with(|s| s.replace(scope));
+        Self { prev }
+    }
+}
+
+impl Drop for ThunkScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        THUNK_SCOPE.with(|s| {
+            *s.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(super) fn has_lazy_thunk(name: &Arc<str>) -> bool {
+    THUNK_SCOPE.with(|s| {
+        let mut cur = s.borrow().clone();
+        while let Some(list) = cur {
+            if std::ptr::addr_eq(Arc::as_ptr(&list.node.name), Arc::as_ptr(name))
+                || *list.node.name == **name
+            {
+                return true;
+            }
+            cur = list.next.clone();
+        }
+        false
+    })
+}
+
+pub(super) fn lookup_and_force_thunk(name: &Arc<str>) -> Option<Result<Value>> {
+    let found = THUNK_SCOPE.with(|s| {
+        let mut cur = s.borrow().clone();
+        while let Some(list) = cur {
+            if std::ptr::addr_eq(Arc::as_ptr(&list.node.name), Arc::as_ptr(name))
+                || *list.node.name == **name
+            {
+                return Some(list.node.clone());
+            }
+            cur = list.next.clone();
+        }
+        None
+    })?;
+    let deferred = {
+        let state = found.state.borrow();
+        match &*state {
+            ThunkState::Evaluated(res) => return Some(res.clone()),
+            ThunkState::Deferred {
+                expr,
+                env,
+                defs,
+                parent,
+            } => (expr.clone(), env.clone(), defs.clone(), parent.clone()),
+        }
+    };
+    let (expr, mut thunk_env, thunk_defs, parent) = deferred;
+    let _guard = ThunkScopeGuard::enter(parent);
+    let res = eval(&expr, &mut thunk_env, &thunk_defs);
+    *found.state.borrow_mut() = ThunkState::Evaluated(res.clone());
+    Some(res)
+}
+
+/// Expressions that may perform side effects, recursion, or combinatorial work
+/// are truly deferred until demanded; cheap pure expressions can be eagerly
+/// evaluated with any error deferred until demanded, avoiding `Env`/`Definitions`
+/// cloning on hot call paths while preserving exact call-by-need semantics.
+fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::OldValue | Expr::Any | Expr::EmptyBag => false,
+        Expr::Var(name) => !env.contains_key(name) && has_lazy_thunk(name),
+        Expr::Prime(name) => !env.contains_key(&crate::intern::primed_name(name)),
+        Expr::Print(..)
+        | Expr::PrintT(..)
+        | Expr::Assert(..)
+        | Expr::TLCSet(..)
+        | Expr::TLCGet(..)
+        | Expr::RandomElement(..)
+        | Expr::JavaTime
+        | Expr::SystemTime
+        | Expr::FnCall(..)
+        | Expr::QualifiedCall(..)
+        | Expr::CustomOp(..)
+        | Expr::Let(..)
+        | Expr::Powerset(..)
+        | Expr::FunctionSet(..)
+        | Expr::Permutations(..)
+        | Expr::SubBag(..)
+        | Expr::Choose(..)
+        | Expr::ChooseUnbounded(..)
+        | Expr::Forall(..)
+        | Expr::Exists(..)
+        | Expr::SetFilter(..)
+        | Expr::SetMap(..)
+        | Expr::FnDef(..)
+        | Expr::RecordSet(..)
+        | Expr::Cartesian(..)
+        | Expr::EnabledOp(..) => true,
+        Expr::Not(e)
+        | Expr::Neg(e)
+        | Expr::Cardinality(e)
+        | Expr::IsFiniteSet(e)
+        | Expr::BigUnion(e)
+        | Expr::Domain(e)
+        | Expr::Len(e)
+        | Expr::Head(e)
+        | Expr::Tail(e)
+        | Expr::TransitiveClosure(e)
+        | Expr::ReflexiveTransitiveClosure(e)
+        | Expr::SeqSet(e)
+        | Expr::TLCToString(e)
+        | Expr::TLCEval(e)
+        | Expr::IsABag(e)
+        | Expr::BagToSet(e)
+        | Expr::SetToBag(e)
+        | Expr::BagUnion(e)
+        | Expr::BagCardinality(e)
+        | Expr::RecordAccess(e, _)
+        | Expr::TupleAccess(e, _)
+        | Expr::LabeledAction(_, e) => needs_deferred_thunk(e, env),
+        Expr::And(l, r)
+        | Expr::Or(l, r)
+        | Expr::Implies(l, r)
+        | Expr::Equiv(l, r)
+        | Expr::Eq(l, r)
+        | Expr::Neq(l, r)
+        | Expr::Lt(l, r)
+        | Expr::Le(l, r)
+        | Expr::Gt(l, r)
+        | Expr::Ge(l, r)
+        | Expr::Add(l, r)
+        | Expr::Sub(l, r)
+        | Expr::Mul(l, r)
+        | Expr::Div(l, r)
+        | Expr::Mod(l, r)
+        | Expr::Exp(l, r)
+        | Expr::BitwiseAnd(l, r)
+        | Expr::In(l, r)
+        | Expr::NotIn(l, r)
+        | Expr::Union(l, r)
+        | Expr::Intersect(l, r)
+        | Expr::SetMinus(l, r)
+        | Expr::Subset(l, r)
+        | Expr::ProperSubset(l, r)
+        | Expr::Concat(l, r)
+        | Expr::Append(l, r)
+        | Expr::SetRange(l, r)
+        | Expr::FnApp(l, r)
+        | Expr::FnMerge(l, r)
+        | Expr::SingleFn(l, r)
+        | Expr::SortSeq(l, r)
+        | Expr::SelectSeq(l, r)
+        | Expr::BagIn(l, r)
+        | Expr::BagAdd(l, r)
+        | Expr::BagSub(l, r)
+        | Expr::BagOfAll(l, r)
+        | Expr::CopiesIn(l, r)
+        | Expr::SqSubseteq(l, r) => needs_deferred_thunk(l, env) || needs_deferred_thunk(r, env),
+        Expr::If(c, t, e) | Expr::SubSeq(c, t, e) => {
+            needs_deferred_thunk(c, env)
+                || needs_deferred_thunk(t, env)
+                || needs_deferred_thunk(e, env)
+        }
+        Expr::SetEnum(elems) | Expr::TupleLit(elems) => {
+            elems.iter().any(|e| needs_deferred_thunk(e, env))
+        }
+        Expr::RecordLit(fields) => fields.iter().any(|(_, e)| needs_deferred_thunk(e, env)),
+        Expr::Case(branches) => branches
+            .iter()
+            .any(|(c, r)| needs_deferred_thunk(c, env) || needs_deferred_thunk(r, env)),
+        Expr::Except(b, updates) => {
+            needs_deferred_thunk(b, env)
+                || updates.iter().any(|(ks, v)| {
+                    ks.iter().any(|k| needs_deferred_thunk(k, env)) || needs_deferred_thunk(v, env)
+                })
+        }
+        _ => true,
+    }
+}
+
+/// Evaluate `body` under `body_defs` with `bindings` bound call-by-need using the
+/// caller's `env`, `arg_defs`, and active thunk scope. Unreferenced bindings are
+/// never evaluated; simple pure bindings avoid cloning `env`/`defs` while still
+/// deferring any evaluation error until demanded; potentially recursive,
+/// combinatorial, or side-effecting bindings are truly deferred until demanded.
+fn eval_with_lazy_bindings(
+    bindings: &[(Arc<str>, &Expr)],
+    body: &Expr,
+    env: &mut Env,
+    arg_defs: &Definitions,
+    body_defs: &Definitions,
+) -> Result<Value> {
+    let mut referenced: Vec<(&Arc<str>, &Expr)> = Vec::with_capacity(bindings.len());
+    let mut any_deferred = false;
+    for (param, arg_expr) in bindings {
+        if super::ast_utils::expr_references(body, param) {
+            if needs_deferred_thunk(arg_expr, env) {
+                any_deferred = true;
+            }
+            referenced.push((param, *arg_expr));
+        }
+    }
+    if referenced.is_empty() {
+        return eval(body, env, body_defs);
+    }
+
+    let call_site_parent = if any_deferred {
+        THUNK_SCOPE.with(|s| s.borrow().clone())
+    } else {
+        None
+    };
+    let call_site_env = if any_deferred {
+        Some(env.clone())
+    } else {
+        None
+    };
+
+    let mut new_scope: Option<ThunkScope> = None;
+    let mut env_updates: Vec<(Arc<str>, Option<Value>)> = Vec::with_capacity(referenced.len());
+
+    for (param, arg_expr) in referenced {
+        if needs_deferred_thunk(arg_expr, env) {
+            let base_scope = new_scope
+                .get_or_insert_with(|| call_site_parent.clone())
+                .clone();
+            let node = Rc::new(ThunkNode {
+                name: param.clone(),
+                state: RefCell::new(ThunkState::Deferred {
+                    expr: arg_expr.clone(),
+                    env: call_site_env.as_ref().expect("captured env").clone(),
+                    defs: arg_defs.clone(),
+                    parent: call_site_parent.clone(),
+                }),
+            });
+            new_scope = Some(Some(Rc::new(ThunkList {
+                node,
+                next: base_scope,
+            })));
+            env_updates.push((param.clone(), None));
+        } else {
+            match eval(arg_expr, env, arg_defs) {
+                Ok(val) => env_updates.push((param.clone(), Some(val))),
+                Err(err) => {
+                    let base_scope = new_scope
+                        .get_or_insert_with(|| THUNK_SCOPE.with(|s| s.borrow().clone()))
+                        .clone();
+                    let node = Rc::new(ThunkNode {
+                        name: param.clone(),
+                        state: RefCell::new(ThunkState::Evaluated(Err(err))),
+                    });
+                    new_scope = Some(Some(Rc::new(ThunkList {
+                        node,
+                        next: base_scope,
+                    })));
+                    env_updates.push((param.clone(), None));
+                }
+            }
+        }
+    }
+
+    let mut prevs: Vec<(Arc<str>, Option<Value>)> = Vec::with_capacity(env_updates.len());
+    for (param, maybe_val) in env_updates {
+        let prev = match maybe_val {
+            Some(val) => env.insert(param.clone(), val),
+            None => env.remove(&param),
+        };
+        prevs.push((param, prev));
+    }
+
+    let _guard = new_scope.map(ThunkScopeGuard::enter);
+    let result = eval(body, env, body_defs);
+    for (param, prev) in prevs.into_iter().rev() {
+        match prev {
+            Some(old) => {
+                env.insert(param, old);
+            }
+            None => {
+                env.remove(&param);
+            }
+        }
+    }
+    result
+}
 
 pub(crate) const STACK_RED_ZONE: usize = 512 * 1024;
 pub(crate) const STACK_GROWTH: usize = 8 * 1024 * 1024;
@@ -98,6 +414,19 @@ fn unchanged_variables(
             .all(|item| unchanged_variables(item, defs, unfoldings, out)),
         _ => false,
     }
+}
+
+/// Whether a bound argument/expression containing a primed variable must be
+/// substituted as AST because `body` evaluates it inside `ENABLED` (outside
+/// any `$primed` next-state wrapper).
+fn needs_prime_substitution(
+    arg: &Expr,
+    body: &Expr,
+    arg_defs: &Definitions,
+    body_defs: &Definitions,
+) -> bool {
+    super::ast_utils::has_definite_prime_ref(arg, arg_defs)
+        && super::ast_utils::reaches_enabled_outside_primed(body, body_defs)
 }
 
 /// `body` evaluated with `params` replaced by `args` as expressions rather than
@@ -188,6 +517,9 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         Expr::Var(name) => {
             if let Some(val) = env.get(name) {
                 return Ok(val.clone());
+            }
+            if let Some(res) = lookup_and_force_thunk(name) {
+                return res;
             }
             if let Some((params, body)) = defs.get(name)
                 && params.is_empty()
@@ -860,35 +1192,16 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                     .iter()
                     .any(|arg| super::ast_utils::is_operator_reference(arg, env, defs))
                     || super::ast_utils::operator_primes_parameter(params, body, defs)
+                    || params.iter().zip(args.iter()).any(|(param, arg)| {
+                        super::ast_utils::expr_references(body, param)
+                            && needs_prime_substitution(arg, body, defs, defs)
+                    })
                 {
                     return eval_substituted(body, params, args, env, defs);
                 }
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for arg_expr in args {
-                    match eval(arg_expr, env, defs) {
-                        Ok(value) => arg_vals.push(value),
-                        Err(_) if super::ast_utils::contains_prime_ref(arg_expr, defs) => {
-                            return eval_substituted(body, params, args, env, defs);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                let mut prevs = Vec::with_capacity(params.len());
-                for (param, val) in params.iter().zip(arg_vals) {
-                    prevs.push((param.clone(), env.insert(param.clone(), val)));
-                }
-                let result = eval(body, env, defs);
-                for (param, prev) in prevs {
-                    match prev {
-                        Some(old) => {
-                            env.insert(param, old);
-                        }
-                        None => {
-                            env.remove(&param);
-                        }
-                    }
-                }
-                result
+                let bindings: Vec<(Arc<str>, &Expr)> =
+                    params.iter().cloned().zip(args.iter()).collect();
+                eval_with_lazy_bindings(&bindings, body, env, defs, defs)
             } else {
                 Err(EvalError::undefined_var_with_env(name.clone(), env, defs))
             }
@@ -930,28 +1243,20 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                         params.len()
                     )));
                 }
-                if super::ast_utils::operator_primes_parameter(params, body, defs) {
+                if super::ast_utils::operator_primes_parameter(params, body, defs)
+                    || (super::ast_utils::expr_references(body, &params[0])
+                        && needs_prime_substitution(left, body, defs, defs))
+                    || (super::ast_utils::expr_references(body, &params[1])
+                        && needs_prime_substitution(right, body, defs, defs))
+                {
                     let args = [(**left).clone(), (**right).clone()];
                     return eval_substituted(body, params, &args, env, defs);
                 }
-                let lv = eval(left, env, defs)?;
-                let rv = eval(right, env, defs)?;
-                let mut prevs = Vec::with_capacity(2);
-                for (param, val) in params.iter().zip([lv, rv]) {
-                    prevs.push((param.clone(), env.insert(param.clone(), val)));
-                }
-                let result = eval(body, env, defs);
-                for (param, prev) in prevs {
-                    match prev {
-                        Some(old) => {
-                            env.insert(param, old);
-                        }
-                        None => {
-                            env.remove(&param);
-                        }
-                    }
-                }
-                result
+                let bindings = [
+                    (params[0].clone(), left.as_ref()),
+                    (params[1].clone(), right.as_ref()),
+                ];
+                eval_with_lazy_bindings(&bindings, body, env, defs, defs)
             } else {
                 Err(EvalError::domain_error(format!(
                     "undefined custom operator: \\{}",
@@ -1004,7 +1309,9 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
 
         Expr::Domain(f) => {
             let definition = match f.as_ref() {
-                Expr::Var(name) if !env.contains_key(name) => function_definition(name, defs),
+                Expr::Var(name) if !env.contains_key(name) && !has_lazy_thunk(name) => {
+                    function_definition(name, defs)
+                }
                 Expr::FnDef(..) => FunctionDefinition::of(f),
                 _ => None,
             };
@@ -1655,29 +1962,18 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                 }
                 result
             } else {
+                if !super::ast_utils::expr_references(body, var) {
+                    return eval(body, env, defs);
+                }
                 let bound = std::slice::from_ref(var);
                 let binding_arg = std::slice::from_ref(binding.as_ref());
-                if super::ast_utils::is_operator_reference(binding, env, defs) {
+                if super::ast_utils::is_operator_reference(binding, env, defs)
+                    || needs_prime_substitution(binding, body, defs, defs)
+                {
                     return eval_substituted(body, bound, binding_arg, env, defs);
                 }
-                let val = match eval(binding, env, defs) {
-                    Ok(value) => value,
-                    Err(_) if super::ast_utils::contains_prime_ref(binding, defs) => {
-                        return eval_substituted(body, bound, binding_arg, env, defs);
-                    }
-                    Err(e) => return Err(e),
-                };
-                let prev = env.insert(var.clone(), val);
-                let result = eval(body, env, defs);
-                match prev {
-                    Some(old) => {
-                        env.insert(var.clone(), old);
-                    }
-                    None => {
-                        env.remove(var);
-                    }
-                }
-                result
+                let bindings = [(var.clone(), binding.as_ref())];
+                eval_with_lazy_bindings(&bindings, body, env, defs, defs)
             }
         }
 
@@ -1786,7 +2082,15 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                 let merged_defs =
                     super::with_instance_definitions(defs, instance_name, instance_defs);
 
-                if super::ast_utils::operator_primes_parameter(params, body, &merged_defs) {
+                if args
+                    .iter()
+                    .any(|arg| super::ast_utils::is_operator_reference(arg, env, defs))
+                    || super::ast_utils::operator_primes_parameter(params, body, &merged_defs)
+                    || params.iter().zip(args.iter()).any(|(param, arg)| {
+                        super::ast_utils::expr_references(body, param)
+                            && needs_prime_substitution(arg, body, defs, &merged_defs)
+                    })
+                {
                     return eval_substituted(body, params, args, env, &merged_defs);
                 }
                 if params.is_empty()
@@ -1795,26 +2099,9 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                     return function_value(Some(op), &definition, env, &merged_defs);
                 }
 
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for arg_expr in args {
-                    arg_vals.push(eval(arg_expr, env, defs)?);
-                }
-                let mut prevs = Vec::with_capacity(params.len());
-                for (param, val) in params.iter().zip(arg_vals) {
-                    prevs.push((param.clone(), env.insert(param.clone(), val)));
-                }
-                let result = eval(body, env, &merged_defs);
-                for (param, prev) in prevs {
-                    match prev {
-                        Some(old) => {
-                            env.insert(param, old);
-                        }
-                        None => {
-                            env.remove(&param);
-                        }
-                    }
-                }
-                result
+                let bindings: Vec<(Arc<str>, &Expr)> =
+                    params.iter().cloned().zip(args.iter()).collect();
+                eval_with_lazy_bindings(&bindings, body, env, defs, &merged_defs)
             }),
             Expr::FnCall(instance_name, instance_args) => {
                 PARAMETERIZED_INSTANCES.with(|inst_ref| {
@@ -1858,30 +2145,18 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                     let merged_defs =
                         super::with_instance_definitions(defs, instance_name, &instance_defs);
 
-                    if super::ast_utils::operator_primes_parameter(params, body, &merged_defs) {
+                    if super::ast_utils::operator_primes_parameter(params, body, &merged_defs)
+                        || params.iter().zip(args.iter()).any(|(param, arg)| {
+                            super::ast_utils::expr_references(body, param)
+                                && needs_prime_substitution(arg, body, defs, &merged_defs)
+                        })
+                    {
                         return eval_substituted(body, params, args, env, &merged_defs);
                     }
 
-                    let mut arg_vals = Vec::with_capacity(args.len());
-                    for arg_expr in args {
-                        arg_vals.push(eval(arg_expr, env, defs)?);
-                    }
-                    let mut prevs = Vec::with_capacity(params.len());
-                    for (param, val) in params.iter().zip(arg_vals) {
-                        prevs.push((param.clone(), env.insert(param.clone(), val)));
-                    }
-                    let result = eval(body, env, &merged_defs);
-                    for (param, prev) in prevs {
-                        match prev {
-                            Some(old) => {
-                                env.insert(param, old);
-                            }
-                            None => {
-                                env.remove(&param);
-                            }
-                        }
-                    }
-                    result
+                    let bindings: Vec<(Arc<str>, &Expr)> =
+                        params.iter().cloned().zip(args.iter()).collect();
+                    eval_with_lazy_bindings(&bindings, body, env, defs, &merged_defs)
                 })
             }
             Expr::Unparsed(unparsed) => Err(EvalError::unparsed(unparsed)),
@@ -1938,7 +2213,7 @@ fn apply_function_definition_at(
     defs: &Definitions,
 ) -> Option<Result<Value>> {
     let target = match f {
-        Expr::Var(name) if !env.contains_key(name) => {
+        Expr::Var(name) if !env.contains_key(name) && !has_lazy_thunk(name) => {
             FunctionTarget::Current(Some(name), function_definition(name, defs)?)
         }
         Expr::Prime(name) => {

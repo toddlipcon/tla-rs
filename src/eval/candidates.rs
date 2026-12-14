@@ -451,7 +451,9 @@ fn collect_candidates_impl<T: CandidateTarget>(
         }
 
         Expr::Let(bound, binding, body) => {
-            if let Ok(val) = eval(binding, env, defs) {
+            if !super::ast_utils::expr_references(body, bound) {
+                collect_candidates_impl(body, env, defs, target, expanding)?;
+            } else if let Ok(val) = eval(binding, env, defs) {
                 let bound = bound.clone();
                 let prev = env.insert(bound.clone(), val);
                 collect_candidates_impl(body, env, defs, target, expanding)?;
