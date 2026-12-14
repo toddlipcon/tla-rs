@@ -311,24 +311,7 @@ fn eval_with_memo_inner(
             eval(expr, env, defs)
         }
 
-        Expr::Let(var, binding, body) => {
-            if let Some((params, op_body)) = super::ast_utils::parameterized_let_op(binding) {
-                let mut local_defs = defs.clone();
-                local_defs.insert(var.clone(), (params, Arc::new(op_body.clone())));
-                return eval_with_memo(body, env, &local_defs, function);
-            }
-            if matches!(binding.as_ref(), Expr::FnDef(..)) {
-                return eval(expr, env, defs);
-            }
-            if super::ast_utils::is_operator_reference(binding, env, defs) {
-                let mut local_defs = defs.clone();
-                local_defs.insert(var.clone(), (vec![], Arc::new((**binding).clone())));
-                return eval_with_memo(body, env, &local_defs, function);
-            }
-            let substituted =
-                crate::substitution::substitute_expr(body, &[(var.clone(), (**binding).clone())]);
-            eval_with_memo(&substituted, env, defs, function)
-        }
+        Expr::Let(..) => eval(expr, env, defs),
 
         Expr::If(cond, then_br, else_br) => {
             let cv = eval_with_memo(cond, env, defs, function)?;

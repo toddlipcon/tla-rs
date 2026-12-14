@@ -1178,4 +1178,122 @@ Inv == (LET act == (x' = 1) IN ENABLED act)
             other => panic!("expected Ok with 2 states, got {other:?}"),
         }
     }
+
+    #[test]
+    fn eval_lazy_function_literals_in_records_tuples_and_projections() {
+        let parse_expr = |src: &str| {
+            let full = format!(
+                "---- MODULE LazyFnTest ----\nEXTENDS Integers, Sequences, TLC\n\
+                 F == [k \\in {{1}} |-> 1 \\div 0]\n\
+                 Test == {src}\n===="
+            );
+            let spec = crate::parser::parse(&full).expect("parse should succeed");
+            let defs = spec.definitions;
+            let body = defs.get("Test").expect("Test def").1.clone();
+            (defs, body)
+        };
+
+        // Unused function literal inside record (Bug1LazyFuncInRecord)
+        let mut env = Env::new();
+        let (defs, body) = parse_expr(
+            r#"[a |-> [k \in {1} |-> [m \in {1} |-> m][2]], b |-> FALSE]["b"] => FALSE"#,
+        );
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        // Eager non-function expression in unused record field still errors (matching TLC)
+        let (defs, body) = parse_expr(r#"[a |-> 1 \div 0, b |-> TRUE]["b"]"#);
+        assert!(eval(&body, &mut env, &defs).is_err());
+
+        // Bad domain of function literal in unused record field still errors (matching TLC)
+        let (defs, body) = parse_expr(r#"[a |-> [k \in (1 \div 0) |-> 0], b |-> TRUE]["b"]"#);
+        assert!(eval(&body, &mut env, &defs).is_err());
+
+        // Tuple projection skipping lazy function literal
+        let (defs, body) = parse_expr(r#"<<[k \in {1} |-> 1 \div 0], TRUE>>[2]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        // Chained projection into lazy function literal applied only at safe key
+        let (defs, body) =
+            parse_expr(r#"([a |-> [k \in {1, 2} |-> IF k = 1 THEN 10 ELSE 1 \div 0]]["a"])[1]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Int(10));
+
+        // Curried function literal applied only at safe keys
+        let (defs, body) = parse_expr(
+            r#"([a \in {1, 2} |-> [b \in {1, 2} |-> IF b = 1 THEN 10 ELSE 1 \div 0]])[1][1]"#,
+        );
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Int(10));
+
+        // LET binding and parameterized LET returning records with lazy function literals
+        let (defs, body) =
+            parse_expr(r#"LET r == [a |-> [k \in {1} |-> 1 \div 0], b |-> TRUE] IN r["b"]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(r#"LET r == [a |-> F, b |-> TRUE] IN r["b"]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(
+            r#"LET G(v) == [a |-> [k \in {1} |-> 1 \div 0], b |-> v] IN G(TRUE)["b"]"#,
+        );
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        // EXCEPT over records containing lazy function literals, including @[1]
+        let (defs, body) = parse_expr(
+            r#"[[a |-> [k \in {1} |-> 1 \div 0], b |-> TRUE] EXCEPT !.a = 0]["a"] = 0"#,
+        );
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(
+            r#"[[a |-> [k \in {1, 2} |-> IF k = 1 THEN 10 ELSE 1 \div 0], b |-> TRUE] EXCEPT !.a = @[1]]["a"]"#,
+        );
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Int(10));
+
+        // Sequence operations preserving lazy function elements
+        let (defs, body) = parse_expr(r#"Tail(<<[k \in {1} |-> 1 \div 0], TRUE>>)[1]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(r#"Append(<<[k \in {1} |-> 1 \div 0]>>, TRUE)[2]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(r#"SubSeq(<<[k \in {1} |-> 1 \div 0], TRUE>>, 2, 2)[1]"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+
+        let (defs, body) = parse_expr(r#"Head(<<TRUE, [k \in {1} |-> 1 \div 0]>>)"#);
+        assert_eq!(eval(&body, &mut env, &defs).unwrap(), Value::Bool(true));
+    }
+
+    #[test]
+    fn eval_recursive_function_with_let_and_record_projection_memoizes_linearly() {
+        // Without preserving RecursiveFunction pointer identity across PartialValue
+        // projections and call-by-need LET evaluation, this took O(2^N).
+        let src = r#"---- MODULE RecFunLetMemo ----
+EXTENDS Integers, Sequences
+IntIsEvenFun(n) ==
+    LET parity[k \in 0..50] ==
+            IF k = 0 THEN [even |-> TRUE, odd |-> FALSE]
+            ELSE LET p == parity[k - 1] IN [even |-> p.odd, odd |-> p.even]
+    IN parity[n].even
+ViaTuple(n) ==
+    LET parity[k \in 0..50] ==
+            IF k = 0 THEN [even |-> TRUE, odd |-> FALSE]
+            ELSE LET p == parity[k - 1] IN [even |-> p.odd, odd |-> p.even]
+    IN Head(<<parity, 0>>)[n].even
+Test50 == IntIsEvenFun(50)
+Test49 == IntIsEvenFun(49)
+TestViaTuple == ViaTuple(50)
+===="#;
+        let spec = crate::parser::parse(src).expect("parse should succeed");
+        let defs = spec.definitions;
+        assert_eq!(
+            eval(&defs.get("Test50").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&defs.get("Test49").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&defs.get("TestViaTuple").unwrap().1, &mut Env::new(), &defs).unwrap(),
+            Value::Bool(true)
+        );
+    }
 }

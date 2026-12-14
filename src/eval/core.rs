@@ -123,10 +123,16 @@ pub(super) fn lookup_and_force_thunk(name: &Arc<str>) -> Option<Result<Value>> {
 /// are truly deferred until demanded; cheap pure expressions can be eagerly
 /// evaluated with any error deferred until demanded, avoiding `Env`/`Definitions`
 /// cloning on hot call paths while preserving exact call-by-need semantics.
-fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
+fn needs_deferred_thunk(expr: &Expr, env: &Env, defs: &Definitions) -> bool {
     match expr {
         Expr::Lit(_) | Expr::BigInt(_) | Expr::OldValue | Expr::Any | Expr::EmptyBag => false,
-        Expr::Var(name) => !env.contains_key(name) && has_lazy_thunk(name),
+        Expr::Var(name) => {
+            !env.contains_key(name)
+                && (has_lazy_thunk(name)
+                    || defs
+                        .get(name)
+                        .is_some_and(|(p, b)| p.is_empty() && matches!(b.as_ref(), Expr::FnDef(..))))
+        }
         Expr::Prime(name) => !env.contains_key(&crate::intern::primed_name(name)),
         Expr::Print(..)
         | Expr::PrintT(..)
@@ -175,7 +181,7 @@ fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
         | Expr::BagCardinality(e)
         | Expr::RecordAccess(e, _)
         | Expr::TupleAccess(e, _)
-        | Expr::LabeledAction(_, e) => needs_deferred_thunk(e, env),
+        | Expr::LabeledAction(_, e) => needs_deferred_thunk(e, env, defs),
         Expr::And(l, r)
         | Expr::Or(l, r)
         | Expr::Implies(l, r)
@@ -213,23 +219,28 @@ fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
         | Expr::BagSub(l, r)
         | Expr::BagOfAll(l, r)
         | Expr::CopiesIn(l, r)
-        | Expr::SqSubseteq(l, r) => needs_deferred_thunk(l, env) || needs_deferred_thunk(r, env),
+        | Expr::SqSubseteq(l, r) => {
+            needs_deferred_thunk(l, env, defs) || needs_deferred_thunk(r, env, defs)
+        }
         Expr::If(c, t, e) | Expr::SubSeq(c, t, e) => {
-            needs_deferred_thunk(c, env)
-                || needs_deferred_thunk(t, env)
-                || needs_deferred_thunk(e, env)
+            needs_deferred_thunk(c, env, defs)
+                || needs_deferred_thunk(t, env, defs)
+                || needs_deferred_thunk(e, env, defs)
         }
         Expr::SetEnum(elems) | Expr::TupleLit(elems) => {
-            elems.iter().any(|e| needs_deferred_thunk(e, env))
+            elems.iter().any(|e| needs_deferred_thunk(e, env, defs))
         }
-        Expr::RecordLit(fields) => fields.iter().any(|(_, e)| needs_deferred_thunk(e, env)),
-        Expr::Case(branches) => branches
+        Expr::RecordLit(fields) => fields
             .iter()
-            .any(|(c, r)| needs_deferred_thunk(c, env) || needs_deferred_thunk(r, env)),
+            .any(|(_, e)| needs_deferred_thunk(e, env, defs)),
+        Expr::Case(branches) => branches.iter().any(|(c, r)| {
+            needs_deferred_thunk(c, env, defs) || needs_deferred_thunk(r, env, defs)
+        }),
         Expr::Except(b, updates) => {
-            needs_deferred_thunk(b, env)
+            needs_deferred_thunk(b, env, defs)
                 || updates.iter().any(|(ks, v)| {
-                    ks.iter().any(|k| needs_deferred_thunk(k, env)) || needs_deferred_thunk(v, env)
+                    ks.iter().any(|k| needs_deferred_thunk(k, env, defs))
+                        || needs_deferred_thunk(v, env, defs)
                 })
         }
         _ => true,
@@ -241,25 +252,26 @@ fn needs_deferred_thunk(expr: &Expr, env: &Env) -> bool {
 /// never evaluated; simple pure bindings avoid cloning `env`/`defs` while still
 /// deferring any evaluation error until demanded; potentially recursive,
 /// combinatorial, or side-effecting bindings are truly deferred until demanded.
-fn eval_with_lazy_bindings(
+fn with_lazy_bindings<T>(
     bindings: &[(Arc<str>, &Expr)],
     body: &Expr,
     env: &mut Env,
     arg_defs: &Definitions,
     body_defs: &Definitions,
-) -> Result<Value> {
+    eval_body: impl FnOnce(&Expr, &mut Env, &Definitions) -> Result<T>,
+) -> Result<T> {
     let mut referenced: Vec<(&Arc<str>, &Expr)> = Vec::with_capacity(bindings.len());
     let mut any_deferred = false;
     for (param, arg_expr) in bindings {
         if super::ast_utils::expr_references(body, param) {
-            if needs_deferred_thunk(arg_expr, env) {
+            if needs_deferred_thunk(arg_expr, env, arg_defs) {
                 any_deferred = true;
             }
             referenced.push((param, *arg_expr));
         }
     }
     if referenced.is_empty() {
-        return eval(body, env, body_defs);
+        return eval_body(body, env, body_defs);
     }
 
     let call_site_parent = if any_deferred {
@@ -277,7 +289,7 @@ fn eval_with_lazy_bindings(
     let mut env_updates: Vec<(Arc<str>, Option<Value>)> = Vec::with_capacity(referenced.len());
 
     for (param, arg_expr) in referenced {
-        if needs_deferred_thunk(arg_expr, env) {
+        if needs_deferred_thunk(arg_expr, env, arg_defs) {
             let base_scope = new_scope
                 .get_or_insert_with(|| call_site_parent.clone())
                 .clone();
@@ -326,7 +338,7 @@ fn eval_with_lazy_bindings(
     }
 
     let _guard = new_scope.map(ThunkScopeGuard::enter);
-    let result = eval(body, env, body_defs);
+    let result = eval_body(body, env, body_defs);
     for (param, prev) in prevs.into_iter().rev() {
         match prev {
             Some(old) => {
@@ -338,6 +350,1229 @@ fn eval_with_lazy_bindings(
         }
     }
     result
+}
+
+fn eval_with_lazy_bindings(
+    bindings: &[(Arc<str>, &Expr)],
+    body: &Expr,
+    env: &mut Env,
+    arg_defs: &Definitions,
+    body_defs: &Definitions,
+) -> Result<Value> {
+    with_lazy_bindings(bindings, body, env, arg_defs, body_defs, eval)
+}
+
+fn eval_partial_with_lazy_bindings(
+    bindings: &[(Arc<str>, &Expr)],
+    body: &Expr,
+    env: &mut Env,
+    arg_defs: &Definitions,
+    body_defs: &Definitions,
+) -> Result<PartialValue> {
+    with_lazy_bindings(bindings, body, env, arg_defs, body_defs, eval_partial)
+}
+
+#[derive(Clone)]
+struct LazyFnValue {
+    name: Option<Arc<str>>,
+    param: Arc<str>,
+    domain: Expr,
+    domain_val: Option<Value>,
+    body: Expr,
+    env: Env,
+    defs: Definitions,
+    thunk_scope: ThunkScope,
+}
+
+/// An intermediate value that keeps function literals (`[x \in S |-> body]`)
+/// unforced inside records, tuples, and maps until applied or materialized,
+/// matching TLC's `FcnLambdaValue` laziness.
+#[derive(Clone)]
+enum PartialValue {
+    Strict(Value),
+    LazyFn(Box<LazyFnValue>),
+    Record(BTreeMap<Arc<str>, PartialValue>),
+    Tuple(Vec<PartialValue>),
+    Map(BTreeMap<Value, PartialValue>),
+}
+
+/// Fast syntactic check for whether evaluating `expr` could produce an unforced
+/// `PartialValue` (a `FnDef` or a container holding one). Avoids entering
+/// `eval_partial` on hot projection paths like `m[i][j]` or `r.a.b` when the
+/// base expression is already a strict value in `env`.
+fn may_need_partial(expr: &Expr, env: &Env) -> bool {
+    match expr {
+        Expr::Var(name) => !env.contains_key(name),
+        Expr::Lit(_) | Expr::BigInt(_) | Expr::Prime(_) => false,
+        Expr::FnDef(..)
+        | Expr::OldValue
+        | Expr::Let(..)
+        | Expr::FnCall(..)
+        | Expr::CustomOp(..)
+        | Expr::QualifiedCall(..) => true,
+        Expr::RecordLit(fields) => fields.iter().any(|(_, e)| may_need_partial(e, env)),
+        Expr::TupleLit(elems) => elems.iter().any(|e| may_need_partial(e, env)),
+        Expr::FnApp(f, _)
+        | Expr::RecordAccess(f, _)
+        | Expr::TupleAccess(f, _)
+        | Expr::Head(f)
+        | Expr::Tail(f)
+        | Expr::SubSeq(f, _, _)
+        | Expr::LabeledAction(_, f) => may_need_partial(f, env),
+        Expr::Append(s, e) | Expr::Concat(s, e) | Expr::FnMerge(s, e) => {
+            may_need_partial(s, env) || may_need_partial(e, env)
+        }
+        Expr::SingleFn(_, v) => may_need_partial(v, env),
+        Expr::Except(f, updates) => {
+            may_need_partial(f, env) || updates.iter().any(|(_, v)| may_need_partial(v, env))
+        }
+        Expr::If(_, t, e) => may_need_partial(t, env) || may_need_partial(e, env),
+        Expr::Case(branches) => branches.iter().any(|(_, r)| may_need_partial(r, env)),
+        _ => false,
+    }
+}
+
+thread_local! {
+    static PARTIAL_OLD_VALUE: RefCell<Option<PartialValue>> = const { RefCell::new(None) };
+}
+
+struct PartialOldValueGuard {
+    prev: Option<PartialValue>,
+}
+
+impl PartialOldValueGuard {
+    fn enter(val: Option<PartialValue>) -> Self {
+        let prev = PARTIAL_OLD_VALUE.with(|s| s.replace(val));
+        Self { prev }
+    }
+}
+
+impl Drop for PartialOldValueGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PARTIAL_OLD_VALUE.with(|s| {
+            *s.borrow_mut() = prev;
+        });
+    }
+}
+
+fn lookup_partial_thunk(name: &Arc<str>) -> Option<Result<PartialValue>> {
+    let found = THUNK_SCOPE.with(|s| {
+        let mut cur = s.borrow().clone();
+        while let Some(list) = cur {
+            if std::ptr::addr_eq(Arc::as_ptr(&list.node.name), Arc::as_ptr(name))
+                || *list.node.name == **name
+            {
+                return Some(list.node.clone());
+            }
+            cur = list.next.clone();
+        }
+        None
+    })?;
+    let deferred = {
+        let state = found.state.borrow();
+        match &*state {
+            ThunkState::Evaluated(res) => return Some(res.clone().map(PartialValue::Strict)),
+            ThunkState::Deferred {
+                expr,
+                env,
+                defs,
+                parent,
+            } => (expr.clone(), env.clone(), defs.clone(), parent.clone()),
+        }
+    };
+    let (expr, mut thunk_env, thunk_defs, parent) = deferred;
+    let _guard = ThunkScopeGuard::enter(parent);
+    match eval_partial(&expr, &mut thunk_env, &thunk_defs) {
+        Ok(PartialValue::Strict(val)) => {
+            *found.state.borrow_mut() = ThunkState::Evaluated(Ok(val.clone()));
+            Some(Ok(PartialValue::Strict(val)))
+        }
+        Ok(non_strict) => Some(Ok(non_strict)),
+        Err(err) => {
+            *found.state.borrow_mut() = ThunkState::Evaluated(Err(err.clone()));
+            Some(Err(err))
+        }
+    }
+}
+
+fn tuple_access_value(v: Value, idx: usize) -> Result<Value> {
+    match v {
+        Value::Tuple(tv) => tv.get(idx).cloned().ok_or_else(|| {
+            EvalError::domain_error(format!(
+                "sequence index {} out of bounds (sequence has {} elements)",
+                idx + 1,
+                tv.len()
+            ))
+        }),
+        Value::Fn(fv) => {
+            let key = Value::Int((idx + 1) as i64);
+            fv.get(&key).cloned().ok_or_else(|| {
+                EvalError::domain_error(format!("key {} not in function domain", idx + 1))
+            })
+        }
+        other => Err(EvalError::TypeMismatch {
+            expected: "Tuple or Fn",
+            got: other,
+            context: Some("tuple access"),
+            span: None,
+        }),
+    }
+}
+
+impl PartialValue {
+    fn from_record(entries: BTreeMap<Arc<str>, PartialValue>) -> Self {
+        if entries.values().all(|v| matches!(v, PartialValue::Strict(_))) {
+            let strict = entries
+                .into_iter()
+                .map(|(k, v)| match v {
+                    PartialValue::Strict(sv) => (k, sv),
+                    _ => unreachable!(),
+                })
+                .collect();
+            PartialValue::Strict(Value::record(strict))
+        } else {
+            PartialValue::Record(entries)
+        }
+    }
+
+    fn from_tuple(entries: Vec<PartialValue>) -> Self {
+        if entries.iter().all(|v| matches!(v, PartialValue::Strict(_))) {
+            let strict = entries
+                .into_iter()
+                .map(|v| match v {
+                    PartialValue::Strict(sv) => sv,
+                    _ => unreachable!(),
+                })
+                .collect();
+            PartialValue::Strict(Value::tuple(strict))
+        } else {
+            PartialValue::Tuple(entries)
+        }
+    }
+
+    fn from_map(entries: BTreeMap<Value, PartialValue>) -> Self {
+        if entries.values().all(|v| matches!(v, PartialValue::Strict(_))) {
+            let strict = entries
+                .into_iter()
+                .map(|(k, v)| match v {
+                    PartialValue::Strict(sv) => (k, sv),
+                    _ => unreachable!(),
+                })
+                .collect();
+            PartialValue::Strict(Value::func(strict))
+        } else {
+            PartialValue::Map(entries)
+        }
+    }
+
+    fn force(self) -> Result<Value> {
+        match self {
+            PartialValue::Strict(v) => Ok(v),
+            PartialValue::Record(fields) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k, v.force()?);
+                }
+                Ok(Value::record(map))
+            }
+            PartialValue::Tuple(elems) => {
+                let mut vec = Vec::with_capacity(elems.len());
+                for e in elems {
+                    vec.push(e.force()?);
+                }
+                Ok(Value::tuple(vec))
+            }
+            PartialValue::Map(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in entries {
+                    map.insert(k, v.force()?);
+                }
+                Ok(Value::func(map))
+            }
+            PartialValue::LazyFn(lazy) => {
+                let LazyFnValue {
+                    name,
+                    param,
+                    domain,
+                    domain_val,
+                    body,
+                    mut env,
+                    defs,
+                    thunk_scope,
+                } = *lazy;
+                let _guard = ThunkScopeGuard::enter(thunk_scope);
+                let is_recursive = name
+                    .as_ref()
+                    .is_some_and(|n| super::ast_utils::expr_references(&body, n));
+                if is_recursive {
+                    if let Some(ref fn_name) = name
+                        && let Some(definition) = function_definition(fn_name, &defs)
+                    {
+                        return function_value(Some(fn_name), &definition, &mut env, &defs);
+                    }
+                }
+                if is_recursive || domain_val.is_none() {
+                    let definition = FunctionDefinition {
+                        param: &param,
+                        domain: &domain,
+                        body: &body,
+                    };
+                    return function_value(name.as_ref(), &definition, &mut env, &defs);
+                }
+                let set = match domain_val.unwrap() {
+                    Value::Set(s) => Arc::unwrap_or_clone(s),
+                    Value::IntSet(d) => {
+                        return Err(EvalError::domain_error(format!(
+                            "cannot enumerate the infinite set {}",
+                            d.name()
+                        )));
+                    }
+                    other => {
+                        return Err(EvalError::TypeMismatch {
+                            expected: "Set",
+                            got: other,
+                            context: None,
+                            span: None,
+                        });
+                    }
+                };
+                let mut map = BTreeMap::new();
+                let prev = env.remove(&param);
+                for key in set {
+                    env.insert(param.clone(), key.clone());
+                    let val = eval(&body, &mut env, &defs)?;
+                    map.insert(key, val);
+                }
+                match prev {
+                    Some(old) => {
+                        env.insert(param, old);
+                    }
+                    None => {
+                        env.remove(&param);
+                    }
+                }
+                Ok(Value::func(map))
+            }
+        }
+    }
+
+    fn apply(self, key: Value) -> Result<PartialValue> {
+        match self {
+            PartialValue::Strict(v) => Ok(PartialValue::Strict(apply_fn_value(v, key)?)),
+            PartialValue::Record(mut rec) => {
+                if let Value::Str(field) = &key {
+                    rec.remove(field).ok_or_else(|| {
+                        EvalError::domain_error(format!(
+                            "key {} not in function domain",
+                            format_value(&key)
+                        ))
+                    })
+                } else {
+                    Err(EvalError::TypeMismatch {
+                        expected: "Str",
+                        got: key,
+                        context: Some("record field"),
+                        span: None,
+                    })
+                }
+            }
+            PartialValue::Tuple(mut tup) => {
+                if let Value::Int(idx) = key {
+                    if idx >= 1 && (idx as usize) <= tup.len() {
+                        Ok(tup.swap_remove((idx as usize) - 1))
+                    } else {
+                        Err(EvalError::domain_error(format!(
+                            "sequence index {} out of bounds (sequence has {} elements)",
+                            idx,
+                            tup.len()
+                        )))
+                    }
+                } else {
+                    Err(EvalError::TypeMismatch {
+                        expected: "Int",
+                        got: key,
+                        context: Some("sequence index"),
+                        span: None,
+                    })
+                }
+            }
+            PartialValue::Map(mut entries) => entries.remove(&key).ok_or_else(|| {
+                EvalError::domain_error(format!("key {} not in function domain", format_value(&key)))
+            }),
+            PartialValue::LazyFn(lazy) => {
+                let LazyFnValue {
+                    name,
+                    param,
+                    domain,
+                    domain_val,
+                    body,
+                    mut env,
+                    defs,
+                    thunk_scope,
+                } = *lazy;
+                let _guard = ThunkScopeGuard::enter(thunk_scope);
+                if let Some(ref fn_name) = name
+                    && super::ast_utils::expr_references(&body, fn_name)
+                {
+                    if let Some(definition) = function_definition(fn_name, &defs) {
+                        return apply_function(Some(fn_name), &definition, key, &mut env, &defs)
+                            .map(PartialValue::Strict);
+                    }
+                    let definition = FunctionDefinition {
+                        param: &param,
+                        domain: &domain,
+                        body: &body,
+                    };
+                    return apply_function(Some(fn_name), &definition, key, &mut env, &defs)
+                        .map(PartialValue::Strict);
+                }
+                let in_domain = match domain_val {
+                    Some(Value::Set(s)) => s.contains(&key),
+                    Some(Value::IntSet(d)) => d.contains(&key),
+                    Some(other) => return Err(EvalError::type_mismatch("Set", other)),
+                    None => {
+                        let resolved =
+                            super::helpers::ResolvedDomain::resolve(&domain, &mut env, &defs)?;
+                        resolved.contains(&key, &domain, &mut env, &defs)?
+                    }
+                };
+                if !in_domain {
+                    return Err(EvalError::domain_error(format!(
+                        "key {} not in function domain",
+                        format_value(&key)
+                    )));
+                }
+                let prev = env.insert(param.clone(), key);
+                let result = eval_partial(&body, &mut env, &defs);
+                match prev {
+                    Some(old) => {
+                        env.insert(param, old);
+                    }
+                    None => {
+                        env.remove(&param);
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    fn record_access(self, field: &Arc<str>) -> Result<PartialValue> {
+        match self {
+            PartialValue::Strict(Value::Record(rec)) => rec
+                .get(field)
+                .cloned()
+                .map(PartialValue::Strict)
+                .ok_or_else(|| EvalError::domain_error(format!("field '{}' not in record", field))),
+            PartialValue::Strict(other) => Err(EvalError::TypeMismatch {
+                expected: "Record",
+                got: other,
+                context: None,
+                span: None,
+            }),
+            PartialValue::Record(mut rec) => rec
+                .remove(field)
+                .ok_or_else(|| EvalError::domain_error(format!("field '{}' not in record", field))),
+            other => {
+                let forced = other.force()?;
+                match forced {
+                    Value::Record(rec) => rec
+                        .get(field)
+                        .cloned()
+                        .map(PartialValue::Strict)
+                        .ok_or_else(|| {
+                            EvalError::domain_error(format!("field '{}' not in record", field))
+                        }),
+                    other => Err(EvalError::TypeMismatch {
+                        expected: "Record",
+                        got: other,
+                        context: None,
+                        span: None,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn tuple_access(self, idx: usize) -> Result<PartialValue> {
+        match self {
+            PartialValue::Strict(v) => tuple_access_value(v, idx).map(PartialValue::Strict),
+            PartialValue::Tuple(mut tup) => {
+                if idx < tup.len() {
+                    Ok(tup.swap_remove(idx))
+                } else {
+                    Err(EvalError::domain_error(format!(
+                        "sequence index {} out of bounds (sequence has {} elements)",
+                        idx + 1,
+                        tup.len()
+                    )))
+                }
+            }
+            PartialValue::LazyFn(_) => self.apply(Value::Int((idx + 1) as i64)),
+            PartialValue::Map(mut entries) => {
+                let key = Value::Int((idx + 1) as i64);
+                entries.remove(&key).ok_or_else(|| {
+                    EvalError::domain_error(format!("key {} not in function domain", idx + 1))
+                })
+            }
+            PartialValue::Record(_) => Err(EvalError::TypeMismatch {
+                expected: "Tuple or Fn",
+                got: self.force()?,
+                context: Some("tuple access"),
+                span: None,
+            }),
+        }
+    }
+
+    fn head(self) -> Result<PartialValue> {
+        match self {
+            PartialValue::Tuple(mut tup) => {
+                if tup.is_empty() {
+                    Err(EvalError::domain_error("Head of empty sequence"))
+                } else {
+                    Ok(tup.remove(0))
+                }
+            }
+            PartialValue::Strict(Value::Tuple(tv)) => tv
+                .first()
+                .cloned()
+                .map(PartialValue::Strict)
+                .ok_or_else(|| EvalError::domain_error("Head of empty sequence")),
+            other => {
+                let v = other.force()?;
+                let tv = match v {
+                    Value::Tuple(t) => Arc::unwrap_or_clone(t),
+                    Value::Fn(f) => fn_as_tuple(&f).ok_or(EvalError::TypeMismatch {
+                        expected: "Tuple",
+                        got: Value::Fn(f),
+                        context: None,
+                        span: None,
+                    })?,
+                    other => {
+                        return Err(EvalError::TypeMismatch {
+                            expected: "Tuple",
+                            got: other,
+                            context: None,
+                            span: None,
+                        });
+                    }
+                };
+                tv.first()
+                    .cloned()
+                    .map(PartialValue::Strict)
+                    .ok_or_else(|| EvalError::domain_error("Head of empty sequence"))
+            }
+        }
+    }
+
+    fn tail(self) -> Result<PartialValue> {
+        match self {
+            PartialValue::Tuple(mut tup) => {
+                if tup.is_empty() {
+                    Err(EvalError::domain_error("Tail of empty sequence"))
+                } else {
+                    tup.remove(0);
+                    Ok(PartialValue::from_tuple(tup))
+                }
+            }
+            other => {
+                let sequence = Sequence::from_value(other.force()?)?;
+                match sequence.len() {
+                    0 => Err(EvalError::domain_error("Tail of empty sequence")),
+                    len => Ok(PartialValue::Strict(sequence.slice(1..len))),
+                }
+            }
+        }
+    }
+
+    fn subseq(self, first: i64, last: i64) -> Result<PartialValue> {
+        match self {
+            PartialValue::Tuple(tup) => {
+                let range = subseq_range(first, last, tup.len())?;
+                let sliced: Vec<PartialValue> = tup
+                    .into_iter()
+                    .skip(range.start)
+                    .take(range.len())
+                    .collect();
+                Ok(PartialValue::from_tuple(sliced))
+            }
+            other => {
+                let sequence = Sequence::from_value(other.force()?)?;
+                Ok(PartialValue::Strict(
+                    sequence.slice(subseq_range(first, last, sequence.len())?),
+                ))
+            }
+        }
+    }
+
+    fn append(self, elem: PartialValue) -> Result<PartialValue> {
+        match (self, elem) {
+            (PartialValue::Strict(Value::Tuple(t)), PartialValue::Strict(ev)) => {
+                let mut tv = Arc::unwrap_or_clone(t);
+                tv.push(ev);
+                Ok(PartialValue::Strict(Value::tuple(tv)))
+            }
+            (PartialValue::Tuple(mut tup), elem) => {
+                tup.push(elem);
+                Ok(PartialValue::from_tuple(tup))
+            }
+            (PartialValue::Strict(Value::Tuple(t)), elem) => {
+                let mut tup: Vec<PartialValue> = t.iter().cloned().map(PartialValue::Strict).collect();
+                tup.push(elem);
+                Ok(PartialValue::Tuple(tup))
+            }
+            (other, elem) => {
+                let v = other.force()?;
+                let mut tv = match v {
+                    Value::Tuple(t) => Arc::unwrap_or_clone(t),
+                    Value::Fn(f) => fn_as_tuple(&f).ok_or(EvalError::TypeMismatch {
+                        expected: "Tuple",
+                        got: Value::Fn(f),
+                        context: None,
+                        span: None,
+                    })?,
+                    other => {
+                        return Err(EvalError::TypeMismatch {
+                            expected: "Tuple",
+                            got: other,
+                            context: None,
+                            span: None,
+                        });
+                    }
+                };
+                match elem {
+                    PartialValue::Strict(ev) => {
+                        tv.push(ev);
+                        Ok(PartialValue::Strict(Value::tuple(tv)))
+                    }
+                    lazy_elem => {
+                        let mut tup: Vec<PartialValue> =
+                            tv.into_iter().map(PartialValue::Strict).collect();
+                        tup.push(lazy_elem);
+                        Ok(PartialValue::Tuple(tup))
+                    }
+                }
+            }
+        }
+    }
+
+    fn concat(self, other: PartialValue) -> Result<PartialValue> {
+        match (self, other) {
+            (PartialValue::Tuple(mut a), PartialValue::Tuple(b)) => {
+                a.extend(b);
+                Ok(PartialValue::from_tuple(a))
+            }
+            (PartialValue::Tuple(mut a), PartialValue::Strict(Value::Tuple(b))) => {
+                a.extend(b.iter().cloned().map(PartialValue::Strict));
+                Ok(PartialValue::from_tuple(a))
+            }
+            (PartialValue::Strict(Value::Tuple(a)), PartialValue::Tuple(b)) => {
+                let mut v: Vec<PartialValue> =
+                    a.iter().cloned().map(PartialValue::Strict).collect();
+                v.extend(b);
+                Ok(PartialValue::from_tuple(v))
+            }
+            (a, b) => {
+                let first = Sequence::from_value(a.force()?)?;
+                let second = Sequence::from_value(b.force()?)?;
+                match (first, second) {
+                    (Sequence::Str(a), Sequence::Str(b)) => {
+                        Ok(PartialValue::Strict(Value::Str(Arc::from(format!("{a}{b}")))))
+                    }
+                    (Sequence::Tuple(a), Sequence::Tuple(b)) => Ok(PartialValue::Strict(
+                        Value::tuple([a.as_slice(), b.as_slice()].concat()),
+                    )),
+                    (Sequence::Str(_), Sequence::Tuple(b)) => Err(EvalError::TypeMismatch {
+                        expected: "Str",
+                        got: Value::Tuple(b),
+                        context: Some("\\o with a string operand"),
+                        span: None,
+                    }),
+                    (Sequence::Tuple(_), Sequence::Str(b)) => Err(EvalError::TypeMismatch {
+                        expected: "Tuple",
+                        got: Value::Str(b),
+                        context: Some("\\o with a sequence operand"),
+                        span: None,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn domain(self) -> Result<Value> {
+        match self {
+            PartialValue::LazyFn(lazy) => {
+                let LazyFnValue {
+                    domain,
+                    domain_val,
+                    mut env,
+                    defs,
+                    thunk_scope,
+                    ..
+                } = *lazy;
+                if let Some(dv) = domain_val {
+                    Ok(dv)
+                } else {
+                    let _guard = ThunkScopeGuard::enter(thunk_scope);
+                    eval(&domain, &mut env, &defs)
+                }
+            }
+            PartialValue::Record(rec) => {
+                let dom: BTreeSet<Value> = rec.keys().map(|f| Value::Str(f.clone())).collect();
+                Ok(Value::set(dom))
+            }
+            PartialValue::Tuple(tup) => {
+                let dom: BTreeSet<Value> =
+                    (1..=tup.len()).map(|i| Value::Int(i as i64)).collect();
+                Ok(Value::set(dom))
+            }
+            PartialValue::Map(entries) => {
+                let dom: BTreeSet<Value> = entries.into_keys().collect();
+                Ok(Value::set(dom))
+            }
+            PartialValue::Strict(fv) => match fv {
+                Value::Fn(fmap) => {
+                    let dom: BTreeSet<Value> = fmap.keys().cloned().collect();
+                    Ok(Value::set(dom))
+                }
+                Value::Tuple(seq) => {
+                    let dom: BTreeSet<Value> =
+                        (1..=seq.len()).map(|i| Value::Int(i as i64)).collect();
+                    Ok(Value::set(dom))
+                }
+                Value::Record(rec) => {
+                    let dom: BTreeSet<Value> = rec.keys().map(|f| Value::Str(f.clone())).collect();
+                    Ok(Value::set(dom))
+                }
+                other => Err(EvalError::type_mismatch_ctx(
+                    "Fn, Sequence or Record",
+                    other,
+                    "DOMAIN",
+                )),
+            },
+        }
+    }
+
+    fn as_partial_map(self) -> Option<BTreeMap<Value, PartialValue>> {
+        match self {
+            PartialValue::Record(r) => Some(
+                r.into_iter()
+                    .map(|(k, v)| (Value::Str(k), v))
+                    .collect(),
+            ),
+            PartialValue::Tuple(t) => Some(
+                t.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Value::Int(i as i64 + 1), v))
+                    .collect(),
+            ),
+            PartialValue::Map(m) => Some(m),
+            PartialValue::Strict(v) => v.as_function_map().map(|m| {
+                m.into_iter()
+                    .map(|(k, v)| (k, PartialValue::Strict(v)))
+                    .collect()
+            }),
+            PartialValue::LazyFn(_) => None,
+        }
+    }
+}
+
+fn step_except_partial_mut<'a>(
+    base: &'a mut PartialValue,
+    key: &Value,
+) -> Result<Option<&'a mut PartialValue>> {
+    if matches!(base, PartialValue::LazyFn(_)) {
+        let owned = std::mem::replace(base, PartialValue::Strict(Value::Bool(false)));
+        *base = PartialValue::Strict(owned.force()?);
+    }
+    match base {
+        PartialValue::Record(rec) => match key {
+            Value::Str(field) => Ok(rec.get_mut(field)),
+            _ => Ok(None),
+        },
+        PartialValue::Tuple(t) => match key {
+            Value::Int(idx) if *idx >= 1 && (*idx as usize) <= t.len() => {
+                Ok(t.get_mut((*idx - 1) as usize))
+            }
+            _ => Ok(None),
+        },
+        PartialValue::Map(m) => Ok(m.get_mut(key)),
+        PartialValue::Strict(v) => match v {
+            Value::Record(rec) => match key {
+                Value::Str(field) if rec.contains_key(field) => {
+                    let promoted: BTreeMap<Arc<str>, PartialValue> = rec
+                        .iter()
+                        .map(|(k, v)| (k.clone(), PartialValue::Strict(v.clone())))
+                        .collect();
+                    *base = PartialValue::Record(promoted);
+                    match base {
+                        PartialValue::Record(r) => Ok(r.get_mut(field)),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => Ok(None),
+            },
+            Value::Tuple(t) => match key {
+                Value::Int(idx) if *idx >= 1 && (*idx as usize) <= t.len() => {
+                    let promoted: Vec<PartialValue> =
+                        t.iter().cloned().map(PartialValue::Strict).collect();
+                    *base = PartialValue::Tuple(promoted);
+                    match base {
+                        PartialValue::Tuple(tv) => Ok(tv.get_mut((*idx - 1) as usize)),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => Ok(None),
+            },
+            Value::Fn(f) => {
+                if f.contains_key(key) {
+                    let promoted: BTreeMap<Value, PartialValue> = f
+                        .iter()
+                        .map(|(k, v)| (k.clone(), PartialValue::Strict(v.clone())))
+                        .collect();
+                    *base = PartialValue::Map(promoted);
+                    match base {
+                        PartialValue::Map(m) => Ok(m.get_mut(key)),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Err(EvalError::domain_error(
+                "EXCEPT requires a record, function or sequence",
+            )),
+        },
+        PartialValue::LazyFn(_) => unreachable!(),
+    }
+}
+
+fn resolve_except_target_mut<'a>(
+    mut cur: &'a mut PartialValue,
+    keys: &[Expr],
+    env: &mut Env,
+    defs: &Definitions,
+) -> Result<Option<&'a mut PartialValue>> {
+    for k in keys {
+        let kv = eval(k, env, defs)?;
+        match step_except_partial_mut(cur, &kv)? {
+            Some(next) => cur = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn eval_partial_except(
+    f: &Expr,
+    updates: &[(Vec<Expr>, Expr)],
+    env: &mut Env,
+    defs: &Definitions,
+) -> Result<PartialValue> {
+    let mut result = eval_partial(f, env, defs)?;
+    if matches!(result, PartialValue::LazyFn(_)) {
+        result = PartialValue::Strict(result.force()?);
+    }
+    match &result {
+        PartialValue::Record(_) | PartialValue::Tuple(_) | PartialValue::Map(_) => {}
+        PartialValue::Strict(v) if v.is_function() => {}
+        _ => {
+            return Err(EvalError::domain_error(
+                "EXCEPT requires a record, function or sequence",
+            ));
+        }
+    }
+
+    for (keys, val) in updates {
+        let Some(target) = resolve_except_target_mut(&mut result, keys, env, defs)? else {
+            continue;
+        };
+        let uses_old = super::ast_utils::expr_contains(val, &Expr::OldValue);
+        let new_val = if !uses_old {
+            eval_partial(val, env, defs)?
+        } else {
+            let at_key: Arc<str> = "@".into();
+            match &*target {
+                PartialValue::Strict(old_v) => {
+                    let prev_at = env.insert(at_key.clone(), old_v.clone());
+                    let _partial_guard = PartialOldValueGuard::enter(None);
+                    let v = eval_partial(val, env, defs);
+                    match prev_at {
+                        Some(old) => {
+                            env.insert(at_key, old);
+                        }
+                        None => {
+                            env.remove(&at_key);
+                        }
+                    }
+                    v?
+                }
+                other => {
+                    let prev_at = env.remove(&at_key);
+                    let _partial_guard = PartialOldValueGuard::enter(Some(other.clone()));
+                    let v = eval_partial(val, env, defs);
+                    match prev_at {
+                        Some(old) => {
+                            env.insert(at_key, old);
+                        }
+                        None => {
+                            env.remove(&at_key);
+                        }
+                    }
+                    v?
+                }
+            }
+        };
+        *target = new_val;
+    }
+    Ok(result)
+}
+
+fn eval_partial(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<PartialValue> {
+    stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+        eval_partial_inner(expr, env, defs)
+    })
+}
+
+fn eval_partial_substituted(
+    body: &Expr,
+    params: &[Arc<str>],
+    args: &[Expr],
+    env: &mut Env,
+    defs: &Definitions,
+) -> Result<PartialValue> {
+    let subs: Vec<(Arc<str>, Expr)> = params.iter().cloned().zip(args.iter().cloned()).collect();
+    eval_partial(&substitute_expr(body, &subs), env, defs)
+}
+
+fn eval_partial_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<PartialValue> {
+    match expr {
+        Expr::FnDef(param, domain, body) => {
+            let domain_val = if is_symbolic_set_expr(domain, env, defs)? {
+                None
+            } else {
+                Some(eval(domain, env, defs)?)
+            };
+            let thunk_scope = THUNK_SCOPE.with(|s| s.borrow().clone());
+            Ok(PartialValue::LazyFn(Box::new(LazyFnValue {
+                name: None,
+                param: param.clone(),
+                domain: (**domain).clone(),
+                domain_val,
+                body: (**body).clone(),
+                env: env.clone(),
+                defs: defs.clone(),
+                thunk_scope,
+            })))
+        }
+
+        Expr::RecordLit(fields) => {
+            let mut rec = BTreeMap::new();
+            for (name, e) in fields {
+                rec.insert(name.clone(), eval_partial(e, env, defs)?);
+            }
+            Ok(PartialValue::from_record(rec))
+        }
+
+        Expr::TupleLit(elems) => {
+            let mut tup = Vec::with_capacity(elems.len());
+            for e in elems {
+                tup.push(eval_partial(e, env, defs)?);
+            }
+            Ok(PartialValue::from_tuple(tup))
+        }
+
+        Expr::SingleFn(key, val) => {
+            let k = eval(key, env, defs)?;
+            let v = eval_partial(val, env, defs)?;
+            let mut m = BTreeMap::new();
+            m.insert(k, v);
+            Ok(PartialValue::from_map(m))
+        }
+
+        Expr::FnMerge(left, right) => {
+            let mut lv = eval_partial(left, env, defs)?;
+            let rv = eval_partial(right, env, defs)?;
+            if matches!(lv, PartialValue::LazyFn(_)) {
+                lv = PartialValue::Strict(lv.force()?);
+            }
+            let rv = if matches!(rv, PartialValue::LazyFn(_)) {
+                PartialValue::Strict(rv.force()?)
+            } else {
+                rv
+            };
+            match (lv.as_partial_map(), rv.as_partial_map()) {
+                (Some(mut lf), Some(rf)) => {
+                    for (k, v) in rf {
+                        lf.entry(k).or_insert(v);
+                    }
+                    Ok(PartialValue::from_map(lf))
+                }
+                _ => {
+                    let lv = eval(left, env, defs)?;
+                    let rv = eval(right, env, defs)?;
+                    Err(EvalError::TypeMismatch {
+                        expected: "Fn @@ Fn",
+                        got: Value::tuple(vec![lv, rv]),
+                        context: Some("function merge"),
+                        span: None,
+                    })
+                }
+            }
+        }
+
+        Expr::FnApp(f, arg) => {
+            if let Expr::Lambda(params, body) = f.as_ref() {
+                if params.len() != 1 {
+                    return Err(EvalError::domain_error(format!(
+                        "lambda expects {} args for [], got 1",
+                        params.len()
+                    )));
+                }
+                let av = eval(arg, env, defs)?;
+                let prev = env.insert(params[0].clone(), av);
+                let result = eval_partial(body, env, defs);
+                match prev {
+                    Some(old) => {
+                        env.insert(params[0].clone(), old);
+                    }
+                    None => {
+                        env.remove(&params[0]);
+                    }
+                }
+                return result;
+            }
+            let is_recursive_var = matches!(f.as_ref(), Expr::Var(name)
+                if !env.contains_key(name)
+                    && !has_lazy_thunk(name)
+                    && function_definition(name, defs)
+                        .is_some_and(|def| super::ast_utils::expr_references(def.body, name)));
+            if (is_recursive_var || matches!(f.as_ref(), Expr::Prime(_) | Expr::QualifiedCall(..)))
+                && let Some(result) = apply_function_definition_at(f, Argument::Expr(arg), env, defs)
+            {
+                return result.map(PartialValue::Strict);
+            }
+            let fval = eval_partial(f, env, defs)?;
+            let av = eval(arg, env, defs)?;
+            fval.apply(av)
+        }
+
+        Expr::RecordAccess(rec, field) => {
+            let rv = eval_partial(rec, env, defs)?;
+            rv.record_access(field)
+        }
+
+        Expr::TupleAccess(tup, idx) => {
+            let is_recursive_var = matches!(tup.as_ref(), Expr::Var(name)
+                if !env.contains_key(name)
+                    && !has_lazy_thunk(name)
+                    && function_definition(name, defs)
+                        .is_some_and(|def| super::ast_utils::expr_references(def.body, name)));
+            if is_recursive_var || matches!(tup.as_ref(), Expr::Prime(_) | Expr::QualifiedCall(..))
+            {
+                let position = Argument::Value(Value::Int((*idx + 1) as i64));
+                if let Some(result) = apply_function_definition_at(tup, position, env, defs) {
+                    return result.map(PartialValue::Strict);
+                }
+            }
+            let tv = eval_partial(tup, env, defs)?;
+            tv.tuple_access(*idx)
+        }
+
+        Expr::Head(seq) => eval_partial(seq, env, defs)?.head(),
+        Expr::Tail(seq) => eval_partial(seq, env, defs)?.tail(),
+        Expr::Append(seq, elem) => {
+            let sv = eval_partial(seq, env, defs)?;
+            let ev = eval_partial(elem, env, defs)?;
+            sv.append(ev)
+        }
+        Expr::Concat(seq1, seq2) => {
+            let s1 = eval_partial(seq1, env, defs)?;
+            let s2 = eval_partial(seq2, env, defs)?;
+            s1.concat(s2)
+        }
+        Expr::SubSeq(seq, start, end) => {
+            let sv = eval_partial(seq, env, defs)?;
+            let first = eval_int(start, env, defs)?;
+            let last = eval_int(end, env, defs)?;
+            sv.subseq(first, last)
+        }
+        Expr::Except(f, updates) => eval_partial_except(f, updates, env, defs),
+
+        Expr::OldValue => {
+            if let Some(pv) = PARTIAL_OLD_VALUE.with(|s| s.borrow().clone()) {
+                return Ok(pv);
+            }
+            let at_key: Arc<str> = "@".into();
+            env.get(&at_key)
+                .cloned()
+                .map(PartialValue::Strict)
+                .ok_or(EvalError::domain_error("@ used outside EXCEPT".to_string()))
+        }
+
+        Expr::If(cond, then_br, else_br) => {
+            if eval_bool(cond, env, defs)? {
+                eval_partial(then_br, env, defs)
+            } else {
+                eval_partial(else_br, env, defs)
+            }
+        }
+
+        Expr::Case(branches) => {
+            for (cond, result) in branches {
+                if eval_bool(cond, env, defs)? {
+                    return eval_partial(result, env, defs);
+                }
+            }
+            Err(EvalError::domain_error("no case matched"))
+        }
+
+        Expr::LabeledAction(_label, action) => eval_partial(action, env, defs),
+
+        Expr::Let(var, binding, body) => {
+            if let Some((params, op_body)) = super::ast_utils::parameterized_let_op(binding) {
+                let mut local_defs = defs.clone();
+                local_defs.insert(var.clone(), (params, Arc::new(op_body.clone())));
+                return eval_partial(body, env, &local_defs);
+            }
+            if let Expr::FnDef(..) = binding.as_ref() {
+                let mut local_defs = defs.clone();
+                local_defs.insert(var.clone(), (vec![], Arc::new((**binding).clone())));
+                let prev = env.remove(var);
+                let result = with_function(var, &local_defs, || eval_partial(body, env, &local_defs));
+                match prev {
+                    Some(old) => {
+                        env.insert(var.clone(), old);
+                    }
+                    None => {
+                        env.remove(var);
+                    }
+                }
+                result
+            } else {
+                if !super::ast_utils::expr_references(body, var) {
+                    return eval_partial(body, env, defs);
+                }
+                let bound = std::slice::from_ref(var);
+                let binding_arg = std::slice::from_ref(binding.as_ref());
+                if super::ast_utils::is_operator_reference(binding, env, defs)
+                    || needs_prime_substitution(binding, body, defs, defs)
+                {
+                    return eval_partial_substituted(body, bound, binding_arg, env, defs);
+                }
+                let bindings = [(var.clone(), binding.as_ref())];
+                eval_partial_with_lazy_bindings(&bindings, body, env, defs, defs)
+            }
+        }
+
+        Expr::Var(name) => {
+            if let Some(val) = env.get(name) {
+                return Ok(PartialValue::Strict(val.clone()));
+            }
+            if let Some(res) = lookup_partial_thunk(name) {
+                return res;
+            }
+            if let Some((params, body)) = defs.get(name)
+                && params.is_empty()
+            {
+                if let Some(def) = FunctionDefinition::of(body) {
+                    let domain_val = if is_symbolic_set_expr(def.domain, env, defs)? {
+                        None
+                    } else {
+                        Some(eval(def.domain, env, defs)?)
+                    };
+                    let thunk_scope = THUNK_SCOPE.with(|s| s.borrow().clone());
+                    return Ok(PartialValue::LazyFn(Box::new(LazyFnValue {
+                        name: Some(name.clone()),
+                        param: def.param.clone(),
+                        domain: def.domain.clone(),
+                        domain_val,
+                        body: def.body.clone(),
+                        env: env.clone(),
+                        defs: defs.clone(),
+                        thunk_scope,
+                    })));
+                }
+                return eval_partial(body, env, defs);
+            }
+            Err(EvalError::undefined_var_with_env(name.clone(), env, defs))
+        }
+
+        Expr::FnCall(name, args)
+            if !matches!(
+                name.as_ref(),
+                "BitAnd"
+                    | "BitOr"
+                    | "BitXor"
+                    | "BitNot"
+                    | "ShiftLeft"
+                    | "LeftShift"
+                    | "ShiftRight"
+                    | "RightShift"
+            ) =>
+        {
+            if let Some((params, body)) = defs.get(name) {
+                if args.len() != params.len() {
+                    return Err(EvalError::domain_error(format!(
+                        "function {} expects {} args, got {}",
+                        name,
+                        params.len(),
+                        args.len()
+                    )));
+                }
+                if args
+                    .iter()
+                    .any(|arg| super::ast_utils::is_operator_reference(arg, env, defs))
+                    || super::ast_utils::operator_primes_parameter(params, body, defs)
+                    || params.iter().zip(args.iter()).any(|(param, arg)| {
+                        super::ast_utils::expr_references(body, param)
+                            && needs_prime_substitution(arg, body, defs, defs)
+                    })
+                {
+                    return eval_partial_substituted(body, params, args, env, defs);
+                }
+                let bindings: Vec<(Arc<str>, &Expr)> =
+                    params.iter().cloned().zip(args.iter()).collect();
+                eval_partial_with_lazy_bindings(&bindings, body, env, defs, defs)
+            } else {
+                Err(EvalError::undefined_var_with_env(name.clone(), env, defs))
+            }
+        }
+
+        Expr::CustomOp(name, left, right) => {
+            if let Some((params, body)) = defs.get(name) {
+                if params.len() != 2 {
+                    return Err(EvalError::domain_error(format!(
+                        "infix operator \\{} is defined with {} parameters, expected 2",
+                        name,
+                        params.len()
+                    )));
+                }
+                if super::ast_utils::operator_primes_parameter(params, body, defs)
+                    || (super::ast_utils::expr_references(body, &params[0])
+                        && needs_prime_substitution(left, body, defs, defs))
+                    || (super::ast_utils::expr_references(body, &params[1])
+                        && needs_prime_substitution(right, body, defs, defs))
+                {
+                    let args = [(**left).clone(), (**right).clone()];
+                    return eval_partial_substituted(body, params, &args, env, defs);
+                }
+                let bindings = [
+                    (params[0].clone(), left.as_ref()),
+                    (params[1].clone(), right.as_ref()),
+                ];
+                eval_partial_with_lazy_bindings(&bindings, body, env, defs, defs)
+            } else {
+                Err(EvalError::domain_error(format!(
+                    "undefined custom operator: \\{}",
+                    name
+                )))
+            }
+        }
+
+        _ => eval(expr, env, defs).map(PartialValue::Strict),
+    }
 }
 
 pub(crate) const STACK_RED_ZONE: usize = 512 * 1024;
@@ -1097,9 +2332,14 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
             if let Some(result) = apply_function_definition_at(f, Argument::Expr(arg), env, defs) {
                 return result;
             }
-            let fval = eval(f, env, defs)?;
+            if !may_need_partial(f, env) {
+                let fval = eval(f, env, defs)?;
+                let av = eval(arg, env, defs)?;
+                return apply_fn_value(fval, av);
+            }
+            let fval = eval_partial(f, env, defs)?;
             let av = eval(arg, env, defs)?;
-            apply_fn_value(fval, av)
+            fval.apply(av)?.force()
         }
 
         Expr::Lambda(_params, _body) => Err(EvalError::domain_error(
@@ -1285,6 +2525,12 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         }
 
         Expr::Except(f, updates) => {
+            let strict_fast_path = !may_need_partial(f, env)
+                && (updates.len() <= 1
+                    || updates.iter().all(|(_, val)| !may_need_partial(val, env)));
+            if !strict_fast_path {
+                return eval_partial_except(f, updates, env, defs)?.force();
+            }
             let mut result = eval(f, env, defs)?;
             if !result.is_function() {
                 return Err(EvalError::domain_error(
@@ -1316,6 +2562,7 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
                 let old_val = cur.clone();
                 let at_key: Arc<str> = "@".into();
                 let prev_at = env.insert(at_key.clone(), old_val);
+                let _partial_guard = PartialOldValueGuard::enter(None);
                 let v = eval(val, env, defs);
                 match prev_at {
                     Some(old) => {
@@ -1335,9 +2582,15 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
 
         Expr::OldValue => {
             let at_key: Arc<str> = "@".into();
-            env.get(&at_key)
-                .cloned()
-                .ok_or(EvalError::domain_error("@ used outside EXCEPT".to_string()))
+            if let Some(val) = env.get(&at_key) {
+                return Ok(val.clone());
+            }
+            if let Some(pv) = PARTIAL_OLD_VALUE.with(|s| s.borrow().clone()) {
+                return pv.force();
+            }
+            Err(EvalError::domain_error(
+                "@ used outside EXCEPT".to_string(),
+            ))
         }
 
         Expr::Domain(f) => {
@@ -1351,27 +2604,11 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
             if let Some(definition) = definition {
                 return eval(definition.domain, env, defs);
             }
-            let fv = eval(f, env, defs)?;
-            match fv {
-                Value::Fn(fmap) => {
-                    let dom: BTreeSet<Value> = fmap.keys().cloned().collect();
-                    Ok(Value::set(dom))
-                }
-                Value::Tuple(seq) => {
-                    let dom: BTreeSet<Value> =
-                        (1..=seq.len()).map(|i| Value::Int(i as i64)).collect();
-                    Ok(Value::set(dom))
-                }
-                Value::Record(rec) => {
-                    let dom: BTreeSet<Value> = rec.keys().map(|f| Value::Str(f.clone())).collect();
-                    Ok(Value::set(dom))
-                }
-                other => Err(EvalError::type_mismatch_ctx(
-                    "Fn, Sequence or Record",
-                    other,
-                    "DOMAIN",
-                )),
+            if !may_need_partial(f, env) {
+                let fv = eval(f, env, defs)?;
+                return PartialValue::Strict(fv).domain();
             }
+            eval_partial(f, env, defs)?.domain()
         }
 
         Expr::FunctionSet(domain, codomain) => {
@@ -1427,10 +2664,13 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         }
 
         Expr::RecordAccess(rec, field) => {
-            let rv = eval_record(rec, env, defs)?;
-            rv.get(field)
-                .cloned()
-                .ok_or_else(|| EvalError::domain_error(format!("field '{}' not in record", field)))
+            if !may_need_partial(rec, env) {
+                let rv = eval_record(rec, env, defs)?;
+                return rv.get(field).cloned().ok_or_else(|| {
+                    EvalError::domain_error(format!("field '{}' not in record", field))
+                });
+            }
+            eval_partial(rec, env, defs)?.record_access(field)?.force()
         }
 
         Expr::TupleLit(elems) => {
@@ -1446,28 +2686,11 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
             if let Some(result) = apply_function_definition_at(tup, position, env, defs) {
                 return result;
             }
-            let v = eval(tup, env, defs)?;
-            match v {
-                Value::Tuple(tv) => tv.get(*idx).cloned().ok_or_else(|| {
-                    EvalError::domain_error(format!(
-                        "sequence index {} out of bounds (sequence has {} elements)",
-                        idx + 1,
-                        tv.len()
-                    ))
-                }),
-                Value::Fn(fv) => {
-                    let key = Value::Int((*idx + 1) as i64);
-                    fv.get(&key).cloned().ok_or_else(|| {
-                        EvalError::domain_error(format!("key {} not in function domain", idx + 1))
-                    })
-                }
-                other => Err(EvalError::TypeMismatch {
-                    expected: "Tuple or Fn",
-                    got: other,
-                    context: Some("tuple access"),
-                    span: None,
-                }),
+            if !may_need_partial(tup, env) {
+                let v = eval(tup, env, defs)?;
+                return tuple_access_value(v, *idx);
             }
+            eval_partial(tup, env, defs)?.tuple_access(*idx)?.force()
         }
 
         Expr::Len(seq) => Ok(Value::Int(
@@ -1475,18 +2698,25 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         )),
 
         Expr::Head(seq) => {
-            let tv = eval_tuple(seq, env, defs)?;
-            tv.first()
-                .cloned()
-                .ok_or_else(|| EvalError::domain_error("Head of empty sequence"))
+            if !may_need_partial(seq, env) {
+                let tv = eval_tuple(seq, env, defs)?;
+                return tv
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| EvalError::domain_error("Head of empty sequence"));
+            }
+            eval_partial(seq, env, defs)?.head()?.force()
         }
 
         Expr::Tail(seq) => {
-            let sequence = Sequence::from_value(eval(seq, env, defs)?)?;
-            match sequence.len() {
-                0 => Err(EvalError::domain_error("Tail of empty sequence")),
-                len => Ok(sequence.slice(1..len)),
+            if !may_need_partial(seq, env) {
+                let sequence = Sequence::from_value(eval(seq, env, defs)?)?;
+                return match sequence.len() {
+                    0 => Err(EvalError::domain_error("Tail of empty sequence")),
+                    len => Ok(sequence.slice(1..len)),
+                };
             }
+            eval_partial(seq, env, defs)?.tail()?.force()
         }
 
         Expr::Append(seq, elem) => {
@@ -1522,10 +2752,16 @@ fn eval_inner(expr: &Expr, env: &mut Env, defs: &Definitions) -> Result<Value> {
         }
 
         Expr::SubSeq(seq, start, end) => {
-            let sequence = Sequence::from_value(eval(seq, env, defs)?)?;
+            if !may_need_partial(seq, env) {
+                let sequence = Sequence::from_value(eval(seq, env, defs)?)?;
+                let first = eval_int(start, env, defs)?;
+                let last = eval_int(end, env, defs)?;
+                return Ok(sequence.slice(subseq_range(first, last, sequence.len())?));
+            }
+            let sv = eval_partial(seq, env, defs)?;
             let first = eval_int(start, env, defs)?;
             let last = eval_int(end, env, defs)?;
-            Ok(sequence.slice(subseq_range(first, last, sequence.len())?))
+            sv.subseq(first, last)?.force()
         }
 
         Expr::SelectSeq(seq, test) => {
